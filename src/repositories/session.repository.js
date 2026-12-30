@@ -1,5 +1,6 @@
 import { supabase } from '../supabase/client.js';
 import { getTodayStr } from '../utils/dateTime.js';
+import { isGuest } from './guest.store.js';
 import { readJSON, writeJSON } from '../utils/safeStorage.js';
 
 const getSessionKey = (userId) => `tomato_user_${userId}_session`;
@@ -27,7 +28,7 @@ const DEFAULT_SESSION = {
 // Returns a promise
 export async function getSession(userId) {
   if (!userId) return getLocalCache(null);
-  if (!supabase) return getLocalCache(userId);
+  if (!supabase || isGuest(userId)) return getLocalCache(userId);
   
   const { data, error } = await supabase
     .from('current_sessions')
@@ -55,6 +56,7 @@ export async function getSession(userId) {
 export async function saveSession(userId, session) {
   if (!userId) return false;
   saveLocalCache(userId, session); // Immediate local cache update
+  if (isGuest(userId)) return true;
   if (!supabase) return false;
   
   const payload = sessionToDb(userId, session);
@@ -98,20 +100,23 @@ function dbToSession(row) {
   };
 }
 
-function sessionToDb(userId, session) {
+export function sessionToDb(userId, session) {
   const row = {
     user_id: userId,
     active_task_id: session.activeTaskId || null,
     mode: session.mode || 'idle',
     is_running: !!session.isRunning,
-    remaining_seconds: session.remainingSeconds || 0,
+    // 서버 칸이 정수라 소수를 보내면 거절됨
+    remaining_seconds: Math.ceil(session.remainingSeconds || 0),
     pause_count: session.pauseCount || 0,
     resumed_count: session.resumedCount || 0,
     completion_key: session.completionKey || null,
     updated_at: new Date().toISOString()
   };
-  if (session.endTime) row.end_time = new Date(session.endTime).toISOString();
-  if (session.startedAt) row.started_at = new Date(session.startedAt).toISOString();
-  if (session.pausedAt) row.paused_at = new Date(session.pausedAt).toISOString();
+  // 0이면 비움. 빼고 보내면 지난 집중의 시각이 서버에 남음
+  const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
+  row.end_time = iso(session.endTime);
+  row.started_at = iso(session.startedAt);
+  row.paused_at = iso(session.pausedAt);
   return row;
 }

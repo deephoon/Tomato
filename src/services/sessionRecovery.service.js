@@ -1,5 +1,5 @@
 import { appState, saveSession } from '../state.js';
-import { completeFocus, resetSession, startFocus, startBreak, resumeSession } from '../timer.js';
+import { completeFocus, resetSession, startTicking } from '../timer.js';
 
 export function recoverSession() {
   const user = appState.auth.user;
@@ -23,11 +23,9 @@ export function recoverSession() {
 
   // If time is still remaining
   if (now < session.endTime) {
-    // Let timer.js handle resuming automatically via `resumeTimerIfRunning` style,
-    // but since we rewrote timer.js, we can just call `resumeSession()`
-    // after making sure remainingSeconds is correct.
+    // resumeSession()은 이미 흐르는 중이면 아무것도 하지 않아 새로고침 뒤 시계가 멈춤. 직접 다시 움직임
     session.remainingSeconds = (session.endTime - now) / 1000;
-    resumeSession();
+    startTicking();
     
     return { 
       status: session.mode === 'focus' ? 'recovered_focus' : 'recovered_break', 

@@ -19,7 +19,7 @@ async function startSync() {
   stopSync(); // stop any existing sync
   
   const user = getRuntimeUser();
-  if (!user) return;
+  if (!user || user.isGuest || !supabase) return;
 
   // Try to setup realtime
   setupRealtime(user.id);
@@ -73,17 +73,8 @@ function setupRealtime(userId) {
 function startPolling() {
   if (pollInterval) clearInterval(pollInterval);
   pollInterval = setInterval(async () => {
-    // If realtime is active, we might skip polling or poll less frequently.
-    // For V12 MVP, we'll poll anyway to ensure state is absolutely correct, 
-    // or we can rely solely on realtime and only poll if it drops.
-    if (isRealtimeActive && !isWidget()) {
-       // On Web Main, if realtime is up, maybe we don't need heavy polling. 
-       // We'll skip unless it's the widget which relies heavily on exact seconds.
-       // Actually, the app calculates remaining time client-side, so polling is just for catching missed updates.
-    }
-
-    const user = getRuntimeUser();
-    if (!user) return;
+    // 보고 있지 않은 탭은 다시 불러오지 않음
+    if (!getRuntimeUser() || document.hidden) return;
     
     // We just call loadCloudState which re-fetches everything and updates the UI if things changed.
     // However, loadCloudState might be too heavy to do every 2 seconds.

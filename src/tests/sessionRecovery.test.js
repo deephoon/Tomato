@@ -38,6 +38,10 @@ describe('sessionRecovery.service', () => {
     expect(result.status).toBe('recovered_focus');
     expect(appState.session.remainingSeconds).toBe(10);
     expect(appState.session.isRunning).toBe(true);
+
+    // 새로고침 뒤에도 시계가 계속 가야 함
+    vi.advanceTimersByTime(4000);
+    expect(Math.round(appState.session.remainingSeconds)).toBe(6);
   });
 
   it('completes focus session if time elapsed while away', () => {

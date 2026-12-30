@@ -1,17 +1,20 @@
 import { supabase } from '../supabase/client.js';
+import { isGuest, readGuest, writeGuest } from './guest.store.js';
 
 export async function getHistory(userId, targetDate) {
+  if (isGuest(userId)) return readGuest().history;
   if (!userId || !supabase) return [];
   let query = supabase.from('focus_history').select('*').eq('user_id', userId);
   if (targetDate) query = query.eq('target_date', targetDate);
-  query = query.order('completed_at', { ascending: true });
+  query = query.order('completed_at', { ascending: false });
   
+  // 서버는 한 번에 1000줄까지만 돌려줌. 최근 것부터 받아 오래된 순으로 뒤집음
   const { data, error } = await query;
   if (error) {
-    console.error('Error fetching history:', error);
-    return [];
+    // 빈 목록으로 돌려주면 기록이 없는 것과 구별이 안 됨
+    throw error;
   }
-  return data.map(dbToHistory);
+  return data.map(dbToHistory).reverse();
 }
 
 export async function saveHistory(userId, history) {
@@ -21,6 +24,11 @@ export async function saveHistory(userId, history) {
 }
 
 export async function appendHistory(userId, item) {
+  if (isGuest(userId)) {
+    const { history } = readGuest();
+    if (history.some(h => h.completionKey === item.completionKey)) return true;
+    return writeGuest({ history: [...history, item] });
+  }
   if (!userId || !supabase) return false;
   
   const payload = historyToDb(userId, item);
@@ -38,9 +46,14 @@ export async function appendHistory(userId, item) {
   return true;
 }
 
-export async function updateHistoryItem(userId, historyId, patch) {
-  if (!userId || !historyId || !supabase) return false;
-  const { error } = await supabase.from('focus_history').update({ reflection: patch.reflection }).eq('id', historyId).eq('user_id', userId);
+// 기기에서 만든 기록 id(h_…)는 서버의 uuid와 달라서 completion_key로 찾음
+export async function updateHistoryItem(userId, completionKey, patch) {
+  if (isGuest(userId)) {
+    const history = readGuest().history.map(h => (h.completionKey === completionKey ? { ...h, reflection: patch.reflection } : h));
+    return writeGuest({ history });
+  }
+  if (!userId || !completionKey || !supabase) return false;
+  const { error } = await supabase.from('focus_history').update({ reflection: patch.reflection }).eq('completion_key', completionKey).eq('user_id', userId);
   if (error) {
     console.error('Error updating history:', error);
     return false;
@@ -49,7 +62,8 @@ export async function updateHistoryItem(userId, historyId, patch) {
 }
 
 // Adapters
-function dbToHistory(row) {
+// 앱 안에서는 날짜를 date로 부르고 서버 칸 이름은 target_date임
+export function dbToHistory(row) {
   return {
     id: row.id,
     taskId: row.task_id,
@@ -59,7 +73,9 @@ function dbToHistory(row) {
     plannedSeconds: row.planned_seconds,
     actualSeconds: row.actual_seconds,
     completedAt: new Date(row.completed_at).getTime(),
-    targetDate: row.target_date,
+    date: row.target_date,
+    pauseCount: row.pause_count,
+    resumedCount: row.resumed_count,
     reflection: row.reflection,
     completionType: row.completion_type,
     completionKey: row.completion_key,
@@ -68,7 +84,7 @@ function dbToHistory(row) {
   };
 }
 
-function historyToDb(userId, item) {
+export function historyToDb(userId, item) {
   return {
     user_id: userId,
     task_id: item.taskId || null,
@@ -78,7 +94,7 @@ function historyToDb(userId, item) {
     planned_seconds: item.plannedSeconds || 0,
     actual_seconds: item.actualSeconds || 0,
     completed_at: item.completedAt ? new Date(item.completedAt).toISOString() : new Date().toISOString(),
-    target_date: item.targetDate,
+    target_date: item.date,
     reflection: item.reflection || null,
     completion_type: item.completionType || 'normal',
     completion_key: item.completionKey,

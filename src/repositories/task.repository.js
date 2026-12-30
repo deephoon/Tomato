@@ -1,7 +1,16 @@
 import { supabase } from '../supabase/client.js';
+import { readJSON, writeJSON } from '../utils/safeStorage.js';
+import { isGuest, readGuest, writeGuest } from './guest.store.js';
 import { dedupeTasksBySignature, normalizeTaskIds } from '../services/taskIdentity.service.js';
 
+// 시작 시각은 서버 표에 칸이 없어 기기에만 둠
+// ponytail: 다른 기기에서는 시각이 안 보임. focus_tasks에 time_label 칸을 더하면 해결됨
+const timesKey = (userId) => `tomato_user_${userId}_times`;
+const saveTimes = (userId, tasks) =>
+  writeJSON(timesKey(userId), Object.fromEntries(tasks.filter(t => t.timeLabel).map(t => [t.id, t.timeLabel])));
+
 export async function getTasks(userId, targetDate) {
+  if (isGuest(userId)) return readGuest().tasks;
   if (!userId || !supabase) return [];
   let query = supabase.from('focus_tasks').select('*').eq('user_id', userId);
   if (targetDate) query = query.eq('target_date', targetDate);
@@ -9,16 +18,20 @@ export async function getTasks(userId, targetDate) {
   
   const { data, error } = await query;
   if (error) {
-    console.error('Error fetching tasks:', error);
-    return [];
+    // 빈 목록으로 돌려주면 다음 저장 때 서버의 할 일을 지우게 됨
+    throw error;
   }
-  return dedupeTasksBySignature(data.map(dbToTask));
+  const times = readJSON(timesKey(userId), {});
+  return dedupeTasksBySignature(data.map(row => ({ ...dbToTask(row), timeLabel: times[row.id] || '' })));
 }
 
-export async function saveTasks(userId, tasks) {
+// prune: 목록에 없는 할 일을 서버에서 지움. 전체를 불러오지 못한 목록이면 false로 불러야 남의 기기에서 만든 할 일이 남음
+export async function saveTasks(userId, tasks, { prune = true } = {}) {
+  if (isGuest(userId)) return writeGuest({ tasks });
   if (!userId || !supabase) return false;
   const currentTasks = Array.isArray(tasks) ? tasks : [];
   normalizeTaskIds(currentTasks);
+  saveTimes(userId, currentTasks);
   const payload = currentTasks.map((t, idx) => taskToDb(userId, { ...t, order: idx }));
   
   if (payload.length > 0) {
@@ -28,6 +41,8 @@ export async function saveTasks(userId, tasks) {
       return false;
     }
   }
+
+  if (!prune) return true;
 
   const ids = payload.map(row => row.id).filter(Boolean);
   let deleteQuery = supabase.from('focus_tasks').delete().eq('user_id', userId);
@@ -73,8 +88,7 @@ function dbToTask(row) {
     status: row.status,
     targetDate: row.target_date,
     order: row.task_order,
-    source: row.source,
-    timeLabel: '' // not stored in DB, handled by UI if needed
+    source: row.source
   };
 }
 

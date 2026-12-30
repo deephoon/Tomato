@@ -3,6 +3,7 @@
 // ==========================================
 import { appState, saveTasks, saveSession, getActiveTask, appendHistoryItem } from './state.js';
 import { generateId } from './utils/id.js';
+import { getTodayStr } from './utils/dateTime.js';
 import { executeCommand } from './services/command.service.js';
 
 let timerInterval = null;
@@ -10,7 +11,34 @@ let timerInterval = null;
 // sub-second timing precision while only repainting the HUD once per second.
 let lastDispatchedSecond = -1;
 
-function getModeDurationSeconds(mode, task) {
+// 숨은 탭에서는 브라우저가 setInterval을 1분에 한 번까지 늦춤
+// 워커의 타이머는 늦춰지지 않아 끝나는 시각에 맞춰 알림을 보낼 수 있음
+let alarm = null;
+function setAlarm(ms) {
+  alarm?.terminate();
+  alarm = null;
+  if (!ms || typeof Worker === 'undefined') return;
+  const url = URL.createObjectURL(new Blob([`setTimeout(() => postMessage(0), ${Math.ceil(ms) + 20})`], { type: 'text/javascript' }));
+  alarm = new Worker(url);
+  URL.revokeObjectURL(url);
+  alarm.onmessage = () => { if (appState.session.isRunning) tick(); };
+}
+
+// 시계를 다시 움직임. 새로고침이나 다른 탭의 변경 뒤에도 씀
+export function startTicking() {
+  if (timerInterval) clearInterval(timerInterval);
+  lastDispatchedSecond = -1;
+  timerInterval = setInterval(tick, 100);
+  setAlarm(appState.session.endTime - Date.now());
+}
+
+function stopTicking() {
+  if (timerInterval) clearInterval(timerInterval);
+  timerInterval = null;
+  setAlarm(0);
+}
+
+export function getModeDurationSeconds(mode, task) {
   if (mode === 'break') {
     const breakMins = task ? (task.breakMinutes || 5) : 5;
     const isLongBreak = appState.session.pomodoroCount > 0 && appState.session.pomodoroCount % 4 === 0;
@@ -47,9 +75,7 @@ export function startFocus(task) {
   appState.session.completionKey = `${task ? task.id : 'notask'}_${now}_${durationSeconds}`;
   appState.session.completedHistoryId = null;
 
-  if (timerInterval) clearInterval(timerInterval);
-  lastDispatchedSecond = -1;
-  timerInterval = setInterval(tick, 100);
+  startTicking();
   saveSession();
   executeCommand('startFocus', { taskId: task ? task.id : null, mode: 'focus' });
   window.dispatchEvent(new CustomEvent('tomato:statechange'));
@@ -66,8 +92,7 @@ export function pauseSession() {
   appState.session.pausedAt = now;
   appState.session.isRunning = false;
   
-  clearInterval(timerInterval);
-  timerInterval = null;
+  stopTicking();
   saveSession();
   executeCommand('pauseSession');
   window.dispatchEvent(new CustomEvent('tomato:statechange'));
@@ -85,9 +110,7 @@ export function resumeSession() {
   appState.session.isRunning = true;
   appState.session.endTime = Date.now() + (appState.session.remainingSeconds * 1000);
   
-  if (timerInterval) clearInterval(timerInterval);
-  lastDispatchedSecond = -1;
-  timerInterval = setInterval(tick, 100);
+  startTicking();
   saveSession();
   executeCommand('resumeSession');
   window.dispatchEvent(new CustomEvent('tomato:statechange'));
@@ -110,10 +133,12 @@ export function completeFocus(options = {}) {
     historyId = generateId('h');
 
     const plannedSeconds = task ? task.focusMinutes * 60 : 25 * 60;
-    const startedAt = appState.session.startedAt || Date.now();
-    // True elapsed time. Cap at planned so a clock that drifts slightly past
-    // the target never reports more than the planned block.
-    const actualSeconds = Math.max(0, Math.min(plannedSeconds, Math.floor((Date.now() - startedAt) / 1000)));
+    const { isRunning, endTime, remainingSeconds } = appState.session;
+    // 앱을 닫아 둔 사이 끝났으면 지금이 아니라 끝난 시각으로 기록함
+    const finishedAt = isRunning && endTime ? Math.min(Date.now(), endTime) : Date.now();
+    // 예정 시간에서 남은 시간을 뺌. 시작 시각으로 재면 멈춘 동안도 집중한 시간이 됨
+    const left = isRunning && endTime ? Math.max(0, (endTime - Date.now()) / 1000) : remainingSeconds;
+    const actualSeconds = Math.max(0, Math.min(plannedSeconds, Math.floor(plannedSeconds - left)));
     const ratio = plannedSeconds > 0 ? actualSeconds / plannedSeconds : 1;
     // Honestly label an early manual stop as a partial run.
     const isPartial = completionType === 'manual_complete' && ratio < 0.95;
@@ -121,16 +146,19 @@ export function completeFocus(options = {}) {
       ? 'Signal cut early — ritual logged as partial.'
       : 'Signal remained stable through completion.';
 
+    const date = getTodayStr(new Date(finishedAt));
+
     // Create new history item
     const historyItem = {
       id: historyId,
       taskId: task ? task.id : null,
-      title: task ? task.title : '이름 없는 집중',
+      title: task ? task.title : '제목 없는 집중',
       focusMinutes: task ? task.focusMinutes : 25,
       breakMinutes: task ? task.breakMinutes : 5,
-      completedAt: Date.now(),
-      date: appState.session.todayDate,
-      sequence: appState.history.filter(h => h.date === appState.session.todayDate).length + 1,
+      completedAt: finishedAt,
+      // 끝난 시각의 날짜. 자정을 넘긴 집중이 어제 기록으로 들어가지 않게 함
+      date,
+      sequence: appState.history.filter(h => h.date === date).length + 1,
       systemNote,
       reflection: null, // to be updated later
       actualSeconds,
@@ -146,11 +174,12 @@ export function completeFocus(options = {}) {
 
     // Update original task
     if (task) {
-      task.status = 'done';
+      // 일찍 끝낸 할 일은 열어 두어 다시 시작할 수 있게 함
+      task.status = isPartial ? 'open' : 'done';
       saveTasks();
     }
     
-    appState.session.pomodoroCount += 1;
+    if (!isPartial) appState.session.pomodoroCount += 1;
     appState.session.completedHistoryId = historyId;
     saveSession();
     executeCommand('completeFocus', { historyItem });
@@ -159,10 +188,7 @@ export function completeFocus(options = {}) {
   // Stop current ticking
   appState.session.isRunning = false;
   appState.session.remainingSeconds = 0;
-  if (timerInterval) {
-    clearInterval(timerInterval);
-    timerInterval = null;
-  }
+  stopTicking();
   saveSession();
   
   // We don't automatically start break here. The UI decides (auto-break on a
@@ -185,9 +211,7 @@ export function startBreak() {
   appState.session.resumedCount = 0;
   appState.session.pausedAt = 0;
 
-  if (timerInterval) clearInterval(timerInterval);
-  lastDispatchedSecond = -1;
-  timerInterval = setInterval(tick, 100);
+  startTicking();
   saveSession();
   executeCommand('startBreak');
   window.dispatchEvent(new CustomEvent('tomato:statechange'));
@@ -208,8 +232,7 @@ export function resetSession() {
   appState.session.completionKey = null;
   appState.session.completedHistoryId = null;
   
-  if (timerInterval) clearInterval(timerInterval);
-  timerInterval = null;
+  stopTicking();
   saveSession();
   window.dispatchEvent(new CustomEvent('tomato:statechange'));
 }
@@ -233,10 +256,7 @@ function tick() {
       // Stop ticking but keep mode === 'break' until a listener transitions us,
       // so the UI layer can pick the next ritual and notify. main.js owns reset.
       appState.session.isRunning = false;
-      if (timerInterval) {
-        clearInterval(timerInterval);
-        timerInterval = null;
-      }
+      stopTicking();
       saveSession();
       window.dispatchEvent(new CustomEvent('tomato:timerend', { detail: { mode: 'break' } }));
     }
@@ -256,11 +276,7 @@ function tick() {
 window.addEventListener('tomato-synced', (e) => {
   if (e.detail.type === 'session') {
     const s = e.detail.payload;
-    if (s.isRunning && !timerInterval) {
-      timerInterval = setInterval(tick, 100);
-    } else if (!s.isRunning && timerInterval) {
-      clearInterval(timerInterval);
-      timerInterval = null;
-    }
+    if (s.isRunning) startTicking();
+    else stopTicking();
   }
 });

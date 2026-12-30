@@ -3,7 +3,7 @@ import { defineConfig, devices } from '@playwright/test';
 /**
  * E2E 설정.
  *
- * - 기본(no-auth) 스모크는 Supabase 로그인 없이 auth-gate UI/부팅/검증/i18n/반응형을 검사한다.
+ * - 기본(no-auth) 시험은 로그인 없이 집중 시작 · 기록 · 새로고침 복원 · i18n · 반응형을 검사한다.
  *   → CI에서 시크릿 없이도 돌릴 수 있다.
  * - auth-flow 스펙은 E2E_EMAIL / E2E_PASSWORD 환경변수가 있을 때만 실행된다(없으면 skip).
  *   → 실제 확인된 테스트 계정으로 로컬에서 전체 플로우를 검증할 때 사용.

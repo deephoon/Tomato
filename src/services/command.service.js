@@ -6,7 +6,7 @@ import { isWidget } from '../utils/runtime.js';
 
 export async function executeCommand(commandName, payload = {}) {
   const user = getRuntimeUser();
-  if (!user) return false;
+  if (!user || user.isGuest) return false;
 
   const cmdObj = {
     id: generateId('cmd'),

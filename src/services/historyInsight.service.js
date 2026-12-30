@@ -1,10 +1,14 @@
+import { getStreakDates } from './archiveQuery.service.js';
+
 // ==========================================
 // ARCHIVE INSIGHT SERVICE
 // ==========================================
 
+// 실제 집중한 초. 예전 기록에 값이 없으면 예정 시간을 씀
+export const secondsOf = (h) => h.actualSeconds ?? (h.focusMinutes || 25) * 60;
+
 export function getTotalFocusMinutes(history) {
-  if (!history || history.length === 0) return 0;
-  return history.reduce((acc, h) => acc + (h.actualSeconds ? Math.floor(h.actualSeconds / 60) : h.focusMinutes), 0);
+  return Math.floor((history || []).reduce((sum, h) => sum + secondsOf(h), 0) / 60);
 }
 
 export function getTodaySessionCount(history, todayDate) {
@@ -12,20 +16,39 @@ export function getTodaySessionCount(history, todayDate) {
   return history.filter(h => h.date === todayDate).length;
 }
 
-export function getLast7DaysFocusMinutes(history, todayDate) {
-  if (!history || history.length === 0) return 0;
-  
-  const today = new Date(todayDate);
-  const sevenDaysAgo = new Date(today);
-  sevenDaysAgo.setDate(today.getDate() - 7);
-  
-  const recentHistory = history.filter(h => {
-    const d = new Date(h.date);
-    return d >= sevenDaysAgo && d <= today;
+// 'YYYY-MM-DD'를 하루 단위 번호로 바꿈. 시간대와 서머타임의 영향을 받지 않음
+const dayNumber = (date) => Math.round(Date.parse(date + 'T00:00:00Z') / 86400000);
+
+// 오늘까지 n일 동안 날마다 몇 분 집중했는지. 오래된 날이 앞에 옴
+export function getDailyMinutes(history, todayDate, days = 14) {
+  const seconds = new Array(days).fill(0);
+  (history || []).forEach(h => {
+    const ago = dayNumber(todayDate) - dayNumber(h.date);
+    if (ago >= 0 && ago < days) seconds[days - 1 - ago] += secondsOf(h);
   });
-  
-  return getTotalFocusMinutes(recentHistory);
+  return seconds.map(s => Math.floor(s / 60));
 }
+
+export function getLast7DaysFocusMinutes(history, todayDate) {
+  return getTotalFocusMinutes((history || []).filter(h => {
+    const ago = dayNumber(todayDate) - dayNumber(h.date);
+    return ago >= 0 && ago < 7;
+  }));
+}
+
+// 집중한 날의 수. 하루를 쉬어도 줄지 않음
+export const getReturnCount = (history) => new Set((history || []).map(h => h.date)).size;
+
+// 월요일부터 오늘까지의 기록
+export function getThisWeek(history, todayDate) {
+  const today = dayNumber(todayDate);
+  // 1970-01-01은 목요일이라 3을 더하면 월요일이 0이 됨
+  const monday = today - ((today + 3) % 7);
+  return (history || []).filter(h => dayNumber(h.date) >= monday && dayNumber(h.date) <= today);
+}
+
+// 이번 주에 집중한 날의 수
+export const getActiveDaysThisWeek = (history, todayDate) => getReturnCount(getThisWeek(history, todayDate));
 
 export function getAverageSessionMinutes(history) {
   if (!history || history.length === 0) return 0;
@@ -102,36 +125,8 @@ export function getLongestFocusSession(history) {
   return longest;
 }
 
-export function getCurrentStreak(history, todayDate) {
-  if (!history || history.length === 0) return 0;
-  
-  const dates = [...new Set(history.map(h => h.date))].sort().reverse();
-  if (dates.length === 0) return 0;
-  
-  const today = new Date(todayDate);
-  const latestDate = new Date(dates[0]);
-  
-  // If the latest record is older than yesterday, streak is broken
-  const diffTime = Math.abs(today - latestDate);
-  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  
-  if (diffDays > 1 && dates[0] !== todayDate) return 0;
-  
-  let streak = 1;
-  for (let i = 0; i < dates.length - 1; i++) {
-    const d1 = new Date(dates[i]);
-    const d2 = new Date(dates[i+1]);
-    const diff = Math.ceil(Math.abs(d1 - d2) / (1000 * 60 * 60 * 24));
-    
-    if (diff === 1) {
-      streak++;
-    } else {
-      break;
-    }
-  }
-  
-  return streak;
-}
+// 이어진 날의 수. 날짜 계산은 archiveQuery 한 곳에서만 함
+export const getCurrentStreak = (history, todayDate) => getStreakDates(history, todayDate).size;
 
 export function getRecentSessions(history, limit = 5) {
   if (!history || history.length === 0) return [];

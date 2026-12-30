@@ -15,6 +15,16 @@ const TEMPLATES = {
   default: ['WARM-UP', 'FOCUS', 'BUILD', 'PUSH', 'REVIEW', 'WRAP-UP']
 };
 
+// 같은 순서의 한국어 단계 이름
+const TEMPLATES_KO = {
+  writing: ['개요 잡기', '초안 쓰기', '살 붙이기', '고쳐 쓰기', '문장 다듬기', '마지막 확인'],
+  study:   ['훑어보기', '읽기', '정리하기', '문제 풀기', '복습하기', '떠올려 보기'],
+  dev:     ['설계하기', '뼈대 만들기', '구현하기', '시험하기', '버그 잡기', '정리하기'],
+  design:  ['자료 모으기', '스케치하기', '시안 넓히기', '화면 만들기', '다듬기', '넘겨주기'],
+  meeting: ['준비하기', '안건 정하기', '논의하기', '결정하기', '할 일 나누기', '정리하기'],
+  default: ['시작하기', '집중하기', '이어 가기', '밀고 나가기', '살펴보기', '마무리하기']
+};
+
 const KEYWORDS = {
   writing: ['write', 'writing', 'essay', 'report', 'blog', 'article', 'draft', 'doc', 'paper',
             '글', '작성', '글쓰기', '보고서', '문서', '에세이', '블로그', '원고', '리포트'],
@@ -83,13 +93,13 @@ function pickPhases(template, count) {
 
 // Main entry: produce labelled focus blocks for a task.
 // Returns [{ title, phase, dur }] where title = "<task> · <PHASE>".
-export function generateSubdivisionBlocks(title, total) {
+export function generateSubdivisionBlocks(title, total, lang = 'en') {
   const clean = String(title || '').trim() || 'FOCUS';
   const minutes = Math.max(10, Math.round(Number(total) || 25));
   const type = inferTaskType(clean);
   const count = blockCount(minutes);
   const durs = splitDurations(minutes, count);
-  const phases = pickPhases(TEMPLATES[type], count);
+  const phases = pickPhases((lang === 'ko' ? TEMPLATES_KO : TEMPLATES)[type], count);
   return durs.map((dur, i) => ({
     title: `${clean} · ${phases[i]}`,
     phase: phases[i],
