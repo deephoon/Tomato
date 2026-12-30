@@ -15,17 +15,18 @@ Tomato — 개인화 집중 리추얼 웹앱. Vanilla JS ESM + Vite, Three.js/GS
 계층: **repositories → services → main.js (DOM/렌더 오케스트레이션)**.
 
 - `src/state.js` — `appState` 단일 스토어 + 영속화. `tasks`/`history`/`session`/`prefs`를 보유하고 repository로 위임.
-- `src/repositories/*.repository.js` — Supabase 데이터 접근(`focus_history`, `tasks`, `user_preferences`, …). 로그인 사용자(`userId`)가 없으면 no-op.
+- `src/repositories/*.repository.js` — Supabase 데이터 접근(`focus_history`, `tasks`, `user_preferences`, …). 로그인하지 않으면 `state.js`가 손님(`userId='guest'`)을 넣고, repository는 `guest.store.js`로 이 기기의 localStorage(`tomato_guest`)에 저장한다. 로그인하면 `adoptGuestData`가 계정으로 한 번 옮긴다.
 - `src/services/*.service.js` — 로직. 순수 분석/쿼리 함수(예: `historyInsight`, `archiveQuery`)와 부수효과 서비스(`sync`, `offlineQueue`, `sessionRecovery` 등)가 섞여 있다.
-- `src/main.js` (~2100줄) — 모든 `render*`/`bind*` + 뷰 전환. DOM의 단일 소유자.
+- `src/main.js` (~900줄) — 모든 `render*`/`bind*` + 뷰 전환. DOM의 단일 소유자. 화면은 오늘(`home`) · 집중/휴식(`focus`) · 계획(`calendar`) · 기록(`archive`) 넷이고, 고치기 · 끝내기 · 기록 · 로그인은 native `<dialog>`.
+- `src/services/quickInput.service.js` — 「내일 오전 10시 발표 자료 50분」 같은 한 줄에서 제목 · 분 · 날짜 · 시각을 읽는다.
 - `src/timer.js` — `Date.now()` 기반 정밀 타이머. 집중 완료 시 `completionKey`로 중복 제거하며 history를 기록.
-- `src/i18n.js` — `dict.en` / `dict.ko` 사전.
-- `src/three-scene.js`, `src/widget/pip.js` — 3D 배경, Document PiP 플로팅 위젯. **둘 다 `main.js`에서 동적 import(lazy-load)** — three/gsap는 첫 paint 후 `requestIdleCallback`로, 위젯은 버튼 누를 때 로드. 정적 import 추가 금지(초기 번들로 끌려옴).
+- `src/i18n.js` — `dict.en` / `dict.ko` 사전. `t(key, vars)`가 `{이름}` 자리를 채우고, `n`이 1이면 영어 단수 문구(`키One`)를 먼저 찾는다.
+- `src/three-scene.js`, `src/widget/pip.js` — 3D 배경, Document PiP 플로팅 위젯. three/gsap는 첫 paint 후 `requestIdleCallback`로 동적 import한다(폭 1100px 이상에서만). 정적 import 추가 금지(초기 번들로 끌려옴). 위젯은 반대로 **정적 import를 유지**한다. 동적 import를 기다리면 사용자 제스처가 끊겨 창이 열리지 않는다. 3D 도형은 오늘 화면에만 보이고, 다른 화면에서는 그리기를 멈춘다.
 - `src/tests/*.test.js` — vitest (jsdom). 순수 서비스 함수를 테스트한다.
 
 ### 번들 / 렌더
-- 초기 JS ~81kB. Three/GSAP(~594kB)·Supabase(~205kB)는 lazy 청크. 큰 의존성을 critical path에 정적 import하지 말 것.
-- `renderAll()`은 **현재 화면만 렌더**하고 나머지(home/calendar/archive)는 `viewDirty`로 표시 → `showView` 진입 시 갱신. 데이터 변경마다 Archive를 다시 그리지 않기 위함. 새 뷰를 추가하면 `viewDirty`/`renderViewData`에 등록.
+- 초기 JS ~278kB(gzip ~78kB, Supabase 포함). Three/GSAP(~590kB)는 lazy 청크. 큰 의존성을 critical path에 정적 import하지 말 것.
+- `renderAll()`은 **현재 화면만 렌더**하고 나머지(home/calendar/archive)는 `viewDirty`로 표시 → `showView` 진입 시 갱신. 데이터 변경마다 Archive를 다시 그리지 않기 위함. 새 뷰를 추가하면 `viewDirty`/`renderView`에 등록. 목록은 `setHTML`로 써서 내용이 같으면 다시 그리지 않는다(초점 유지).
 
 ## Conventions
 - **커밋 메시지는 한국어 Conventional Commits** (`feat:`, `fix:`, `chore:`, `docs:`, `wip:`). AI 공동저자 푸터는 쓰지 않는다.
@@ -40,12 +41,14 @@ Tomato — 개인화 집중 리추얼 웹앱. Vanilla JS ESM + Vite, Three.js/GS
 
 ## i18n DOM 바인딩 (틀리기 쉬움)
 `updateI18nDOM()`이 처리하는 속성:
-- `data-i18n="key"` → 요소의 `innerHTML`(또는 `input[type=button]`의 `value`)에 번역 주입. `<option>`에도 사용 가능.
+- `data-i18n="key"` → 요소의 `textContent`에 번역 주입. `<option>`에도 사용 가능.
 - `data-i18n-ph="key"` → `placeholder` 속성에 주입. (※ `data-i18n-placeholder` 아님)
+- `data-i18n-label="key"` → `aria-label` 속성에 주입.
 
 ## 런타임 주의점
-- **history는 Supabase 인증이 있어야 영속화된다.** 게스트/로컬 history 영속화 경로는 없으므로, 로그아웃 상태에서는 기록이 비어 보인다.
-- **`renderAll()`은 `init()`에서 무조건 1회 실행**되고, 이후 `tomato:statechange`/`tomato:auth-ready`/`tomato:cloud-loaded`/`tomato:userchange`마다 호출된다. `renderAll` 안에서 던져진 예외는 그 시점부터 렌더 사이클(뒤따르는 `updateI18nDOM` 등)을 중단시키므로 조용한 회귀를 만든다 — render 경로에서 **정의되지 않은 함수 호출/throw를 절대 남기지 말 것**.
+- **로그아웃하면 화면의 기록은 손님 것으로 바뀐다.** 계정 기록은 서버에, 손님 기록은 이 기기에 따로 있다.
+- `focus_tasks`에는 시각 칸이 없어 할 일의 시각(`timeLabel`)은 기기에만 저장된다(`tomato_user_<id>_times`).
+- **`renderAll()`은 `init()`에서 무조건 1회 실행**되고, 이후 `tomato:cloud-loaded`/`tomato:userchange`/`tomato-synced`와 탭으로 돌아올 때 호출된다. `tomato:statechange`(1초마다)는 `updateHUD`만 부른다. `renderAll` 안에서 던져진 예외는 그 시점부터 렌더 사이클(뒤따르는 `updateI18nDOM` 등)을 중단시키므로 조용한 회귀를 만든다 — render 경로에서 **정의되지 않은 함수 호출/throw를 절대 남기지 말 것**.
 - 타이머는 100ms로 tick하되 표시 초(MM:SS)가 바뀔 때만 `statechange`를 dispatch한다. 렌더는 idempotent해야 한다.
 - 3D(`init3DScene`)는 헤드리스/비WebGL 환경에서 실패할 수 있어 `try/catch`로 감싸져 있다 — 헤드리스 스모크의 WebGL 콘솔 에러는 정상.
 

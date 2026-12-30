@@ -18,7 +18,12 @@ export const supabase = supabaseUrl && supabaseAnonKey
  */
 export async function getCurrentUser() {
   if (!supabase) return null;
-  const { data: { user } } = await supabase.auth.getUser();
+  const { data, error } = await supabase.auth.getUser();
+  let user = data?.user;
+  // 연결이 끊겨 확인하지 못한 것이면 기기에 남은 로그인 정보를 씀
+  if (!user && error?.name === 'AuthRetryableFetchError') {
+    user = (await supabase.auth.getSession()).data.session?.user;
+  }
   if (!user) return null;
   return {
     ...user,

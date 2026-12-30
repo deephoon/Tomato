@@ -1,4 +1,5 @@
 import { supabase } from '../supabase/client.js';
+import { isGuest } from './guest.store.js';
 import { readJSON, writeJSON } from '../utils/safeStorage.js';
 
 const getPreferenceKey = (userId) => `tomato_user_${userId}_preferences`;
@@ -8,12 +9,14 @@ const DEFAULT_PREFERENCES = {
   breakMinutes: 5,
   lang: 'ko',
   widgetEnabled: true,
-  archiveInsightEnabled: true
+  archiveInsightEnabled: true,
+  // 끝날 때 나는 소리. 기기마다 다를 수 있어 서버에는 보내지 않음
+  sound: true
 };
 
 export async function getPreferences(userId) {
   if (!userId) return getLocalCache(null);
-  if (!supabase) return getLocalCache(userId);
+  if (!supabase || isGuest(userId)) return getLocalCache(userId);
   
   const { data, error } = await supabase
     .from('user_preferences')
@@ -34,6 +37,7 @@ export async function getPreferences(userId) {
 export async function savePreferences(userId, preferences) {
   if (!userId) return false;
   saveLocalCache(userId, preferences);
+  if (isGuest(userId)) return true;
   if (!supabase) return false;
   
   const payload = prefToDb(userId, preferences);

@@ -5,15 +5,15 @@ const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[
 describe('task.repository remote synchronization', () => {
   let upsert;
   let deleteEq;
-  let deleteNot;
+  let deleteIn;
   let listQuery;
   let supabase;
 
   beforeEach(() => {
     vi.resetModules();
     upsert = vi.fn().mockResolvedValue({ error: null });
-    deleteNot = vi.fn().mockResolvedValue({ error: null });
-    deleteEq = vi.fn(() => ({ not: deleteNot }));
+    deleteIn = vi.fn().mockResolvedValue({ error: null });
+    deleteEq = vi.fn(() => ({ in: deleteIn }));
     listQuery = {
       select: vi.fn(() => listQuery),
       eq: vi.fn(() => listQuery),
@@ -33,7 +33,7 @@ describe('task.repository remote synchronization', () => {
     vi.doUnmock('../supabase/client.js');
   });
 
-  it('normalizes local ids before upsert and deletes remote rows not in the current list', async () => {
+  it('normalizes local ids before upsert and leaves every other remote row alone', async () => {
     const { saveTasks } = await import('../repositories/task.repository.js');
     const tasks = [{ id: 't_local_1', title: 'WRITE', focusMinutes: 25, breakMinutes: 5, targetDate: '2026-06-24' }];
 
@@ -44,18 +44,27 @@ describe('task.repository remote synchronization', () => {
       [expect.objectContaining({ id: tasks[0].id, user_id: 'user-1', title: 'WRITE' })],
       { onConflict: 'id' }
     );
-    expect(deleteEq).toHaveBeenCalledWith('user_id', 'user-1');
-    expect(deleteNot).toHaveBeenCalledWith('id', 'in', `(${tasks[0].id})`);
+    expect(deleteEq).not.toHaveBeenCalled();
   });
 
-  it('deletes all remote tasks when the current task list is empty', async () => {
+  it('deletes only the ids the user removed, 100 at a time', async () => {
+    const { saveTasks } = await import('../repositories/task.repository.js');
+    const ids = Array.from({ length: 130 }, (_, i) => `id-${i}`);
+
+    await expect(saveTasks('user-1', [], ids)).resolves.toBe(true);
+
+    expect(upsert).not.toHaveBeenCalled();
+    expect(deleteEq).toHaveBeenCalledWith('user_id', 'user-1');
+    expect(deleteIn.mock.calls.map(([, list]) => list.length)).toEqual([100, 30]);
+  });
+
+  it('an empty list deletes nothing', async () => {
     const { saveTasks } = await import('../repositories/task.repository.js');
 
     await expect(saveTasks('user-1', [])).resolves.toBe(true);
 
     expect(upsert).not.toHaveBeenCalled();
-    expect(deleteEq).toHaveBeenCalledWith('user_id', 'user-1');
-    expect(deleteNot).not.toHaveBeenCalled();
+    expect(deleteEq).not.toHaveBeenCalled();
   });
 
   it('deduplicates repeated remote rows before returning them to the UI', async () => {

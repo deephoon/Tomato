@@ -1,108 +1,136 @@
 import { expect, test } from '@playwright/test';
 
 /**
- * 로그인 없이 돌릴 수 있는 스모크.
+ * 로그인 없이 돌릴 수 있는 시험.
  *
- * Tomato는 auth-gate로 앱 전체를 가리므로, 로그인 전에 검증 가능한 표면은
- * "부팅 안정성 + auth-gate UI + 클라이언트 검증 + i18n + 반응형"이다.
- * 이 티어는 Supabase 시크릿 없이도(=CI에서) 신뢰성 있게 통과해야 한다.
+ * Tomato는 로그인하지 않아도 바로 집중을 시작할 수 있고 기록은 기기에 남는다.
+ * 그래서 핵심 흐름(적기 → 집중 → 끝내기 → 기록)을 Supabase 시크릿 없이(=CI에서) 확인한다.
  */
 
-test.describe('boot & auth-gate (no login required)', () => {
-  test('앱이 uncaught 예외 없이 부팅되고 auth-gate가 보인다', async ({ page }) => {
+const start = async (page, text) => {
+  await page.locator('#quick-title').fill(text);
+  await page.locator('#btn-start').click();
+  await expect(page.locator('body')).toHaveAttribute('data-view', 'focus');
+};
+
+test.describe('로그인 없이 쓰기', () => {
+  test('오류 없이 열리고 바로 적을 수 있다', async ({ page }) => {
     const pageErrors = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
-
     await page.goto('/');
-
-    // auth-gate가 화면을 가린다 (= 로그인 전 기본 상태)
-    const gate = page.locator('#auth-gate');
-    await expect(gate).toBeVisible();
-
+    await expect(page.locator('#quick-title')).toBeVisible();
+    await expect(page.locator('#auth-dialog')).toBeHidden();
     // 3D(WebGL) 콘솔 경고는 헤드리스에서 정상이지만, uncaught JS 예외는 0이어야 한다.
     expect(pageErrors, `uncaught errors:\n${pageErrors.join('\n')}`).toEqual([]);
   });
 
-  test('auth-gate에 이메일/비밀번호 입력과 SIGN IN 버튼이 있다', async ({ page }) => {
+  test('한 줄로 시작해 휴식까지 가고 기록과 메모가 남는다', async ({ page }) => {
+    await page.clock.install();
     await page.goto('/');
-    await expect(page.locator('#auth-email')).toBeVisible();
-    await expect(page.locator('#auth-password')).toBeVisible();
-    await expect(page.locator('#btn-auth-submit')).toBeVisible();
-    await expect(page.locator('#btn-auth-switch')).toBeVisible();
+    await start(page, '보고서 초안 45분');
+    await expect(page.locator('#stage-title')).toHaveText('보고서 초안');
+    await expect(page.locator('#time-left')).toHaveText(/^4[45]:/);
+
+    await page.clock.fastForward('45:02');
+    await expect(page.locator('body')).toHaveAttribute('data-view', 'break');
+    await page.locator('#stage-memo-input').fill('목차까지 정리함');
+    await page.locator('#stage-memo-input').press('Enter');
+    await page.locator('#btn-finish').click();
+    await expect(page.locator('body')).toHaveAttribute('data-view', 'home');
+
+    await page.reload();
+    await page.locator('#tab-archive').click();
+    await expect(page.locator('.record')).toHaveCount(1);
+    await expect(page.locator('.record')).toContainText('목차까지 정리함');
   });
 
-  test('약한 비밀번호는 네트워크 호출 없이 클라이언트 검증에서 막힌다', async ({ page }) => {
+  test('집중 중에 새로고침해도 시계가 이어서 간다', async ({ page }) => {
     await page.goto('/');
-
-    await page.locator('#auth-email').fill('tester@example.com');
-    await page.locator('#auth-password').fill('short'); // 8자 미만 → authErrorPasswordLength
-    await page.locator('#btn-auth-submit').click();
-
-    // 앱 레벨 검증 메시지가 error 상태로 표시되고, 게이트는 그대로 남는다.
-    const message = page.locator('#auth-message');
-    await expect(message).toHaveClass(/error/);
-    await expect(message).not.toBeEmpty();
-    await expect(page.locator('#auth-gate')).toBeVisible();
+    await start(page, '코드 리뷰 25분');
+    await page.reload();
+    const clock = page.locator('#time-left');
+    await expect(clock).toBeVisible();
+    const before = await clock.textContent();
+    await expect(clock).not.toHaveText(before, { timeout: 4000 });
   });
 
-  test('CREATE NEW USER로 전환하면 회원가입 모드(표시 이름 필드)가 나타난다', async ({ page }) => {
+  test('멈추고 이어서 할 수 있고, 1분이 안 되면 기록하지 않는다', async ({ page }) => {
     await page.goto('/');
-
-    const displayField = page.locator('#auth-display-field');
-    const title = page.locator('#auth-title');
-
-    // 로그인 모드에서는 표시 이름 필드가 숨겨져 있다.
-    await expect(displayField).toBeHidden();
-    const signinTitle = (await title.textContent())?.trim();
-
-    await page.locator('#btn-auth-switch').click();
-
-    // 회원가입 모드: 표시 이름 필드 노출 + 타이틀 변경.
-    await expect(displayField).toBeVisible();
-    await expect(title).not.toHaveText(signinTitle || '');
+    await start(page, '잘못 누른 시작 25분');
+    const pause = page.locator('#btn-pause');
+    const running = await pause.textContent();
+    await pause.click();
+    await expect(pause).not.toHaveText(running);
+    await pause.click();
+    await expect(pause).toHaveText(running);
+    await page.locator('#btn-finish').click();
+    await expect(page.locator('body')).toHaveAttribute('data-view', 'home');
+    await page.locator('#tab-archive').click();
+    await expect(page.locator('.record')).toHaveCount(0);
   });
 
-  test('언어 토글이 문구를 바꾼다 (EN ↔ KR)', async ({ page }) => {
+  test('할 일을 지우고 되돌릴 수 있다', async ({ page }) => {
     await page.goto('/');
-
-    const title = page.locator('#auth-title');
-    const before = (await title.textContent())?.trim();
-
-    await page.locator('#btn-auth-lang-toggle').click();
-
-    await expect(title).not.toHaveText(before || '');
+    await page.locator('#quick-title').fill('면접 질문 정리 60분');
+    await page.locator('#btn-second').click();
+    const row = page.locator('#today-list .task');
+    await expect(row).toHaveCount(1);
+    await row.locator('.task-main').click();
+    await page.locator('#btn-delete').click();
+    await expect(row).toHaveCount(0);
+    await page.locator('#toast-act').click();
+    await expect(row).toHaveCount(1);
   });
 
-  test('오프라인이 되면 메타바에 동기화 상태가 표시된다', async ({ page, context }) => {
+  test('언어를 바꾸면 문구가 바뀐다', async ({ page }) => {
     await page.goto('/');
+    const tab = page.locator('#tab-home');
+    const before = await tab.textContent();
+    await page.locator('#btn-lang-toggle').click();
+    await expect(tab).not.toHaveText(before);
+  });
 
-    // 동기화 정상/유휴 상태에서는 배지가 숨겨져 있다.
-    const pill = page.locator('#sync-status');
-    await expect(pill).toBeHidden();
-
-    // 네트워크가 끊기면 OFFLINE 배지가 나타난다.
+  test('오프라인이 되면 저장 상태를 알린다', async ({ page, context }) => {
+    await page.goto('/');
+    const status = page.locator('#sync-status');
+    await expect(status).toBeHidden();
     await context.setOffline(true);
-    await expect(pill).toBeVisible();
-    await expect(pill).toContainText(/OFFLINE|오프라인/);
-
-    // 복구되면 다시 사라진다.
+    await expect(status).toBeVisible();
     await context.setOffline(false);
-    await expect(pill).toBeHidden();
+    await expect(status).toBeHidden();
   });
 });
 
-test.describe('responsive', () => {
+test.describe('로그인 창', () => {
+  test('짧은 비밀번호는 서버에 보내지 않고 막는다', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('#btn-account').click();
+    await page.locator('#auth-email').fill('tester@example.com');
+    await page.locator('#auth-password').fill('short');
+    await page.locator('#btn-auth-submit').click();
+    await expect(page.locator('#auth-message')).toHaveClass(/error/);
+    await expect(page.locator('#auth-dialog')).toBeVisible();
+  });
+
+  test('가입으로 바꾸면 표시 이름 칸이 나타난다', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('#btn-account').click();
+    await expect(page.locator('#auth-display-field')).toBeHidden();
+    await page.locator('#btn-auth-switch').click();
+    await expect(page.locator('#auth-display-field')).toBeVisible();
+  });
+});
+
+test.describe('휴대폰 크기', () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test('390px 모바일에서 auth-gate가 가로 오버플로 없이 들어간다', async ({ page }) => {
+  test('어느 화면도 가로로 넘치지 않는다', async ({ page }) => {
     await page.goto('/');
-    await expect(page.locator('#auth-gate')).toBeVisible();
-
-    const overflow = await page.evaluate(() => {
-      const el = document.documentElement;
-      return el.scrollWidth - el.clientWidth;
-    });
-    // 1px 정도의 서브픽셀 오차는 허용.
-    expect(overflow).toBeLessThanOrEqual(1);
+    for (const tab of ['home', 'calendar', 'archive']) {
+      await page.locator(`#tab-${tab}`).click();
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      // 1px 정도의 서브픽셀 오차는 허용.
+      expect(overflow, tab).toBeLessThanOrEqual(1);
+    }
   });
 });
