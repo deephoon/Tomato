@@ -5,15 +5,18 @@ import * as sessionRepo from './repositories/session.repository.js';
 import * as prefRepo from './repositories/preference.repository.js';
 import { GUEST_ID, guestUser, readGuest, clearGuest } from './repositories/guest.store.js';
 import { getTodayStr } from './utils/dateTime.js';
-import { safeParse, readJSON, writeJSON } from './utils/safeStorage.js';
+import { safeParse, readJSON, writeJSON, removeKey } from './utils/safeStorage.js';
 import { normalizeTaskIds, shouldSkipTaskPersist } from './services/taskIdentity.service.js';
-import { trackWrite } from './services/syncStatus.service.js';
+import { trackWrite, clearSyncFailure } from './services/syncStatus.service.js';
 import {
   readPending,
   setPendingSnapshot,
   clearPendingEntity,
   addPendingHistoryAppend,
-  clearPendingHistoryAppends
+  queueTasks,
+  queueMemo,
+  settlePending,
+  hasPending
 } from './services/pendingWrites.service.js';
 
 let syncedWidgetUser = null;
@@ -30,7 +33,7 @@ export const appState = {
   session: sessionRepo.getLocalCache(null),
   prefs: prefRepo.getLocalCache(null),
   isCloudLoaded: false,
-  // 서버의 할 일을 끝까지 불러왔는지. false면 저장할 때 서버 쪽을 지우지 않음
+  // 서버의 자료를 한 번이라도 끝까지 불러왔는지
   isListComplete: false
 };
 
@@ -54,7 +57,7 @@ export async function loadCloudState() {
     appState.session = sessionRepo.getLocalCache(user.id);
   }
   await lastWrite;
-  const seen = writeCount;
+  const seen = changeCount;
 
   let loadOk = false;
   let prefs;
@@ -69,8 +72,8 @@ export async function loadCloudState() {
 
     // 기다리는 사이 로그인이나 로그아웃을 했으면 앞사람의 자료를 쓰지 않음
     if (appState.auth.user !== user) return;
-    // 기다리는 사이 사용자가 고친 것이 있으면 방금 받은 것은 옛것이라 다시 부름
-    if (writeCount !== seen) return loadCloudState();
+    // 기다리는 사이 사용자가 고쳤거나 밀린 것이 저장됐으면 방금 받은 것은 옛것이라 다시 부름
+    if (changeCount !== seen) return loadCloudState();
     appState.tasks = tasks;
     appState.history = history;
     appState.session = session;
@@ -78,21 +81,40 @@ export async function loadCloudState() {
     loadOk = true;
   } catch (err) {
     console.error("Cloud sync failed, falling back to local cache:", err);
-    if (appState.auth.user !== user || isRefresh) return;
+    if (appState.auth.user !== user) return;
+    // 불러오지 못한 것을 「아직 없습니다」로 보이지 않게 저장 상태 자리에 알림
+    trackWrite(false);
+    if (isRefresh) { checkDayRollover(); return; }
     // 마지막으로 불러온 목록을 보여 줌
     ({ tasks: appState.tasks, history: appState.history } = readJSON(cacheKey(user.id), { tasks: [], history: [] }));
   }
   if (prefs) appState.prefs = prefs;
-  // Offline-first: overlay any unsynced local edits over what we just loaded
-  // (or over the empty/cached state on failure) so the user always sees their
-  // own most recent work, then push them back to remote when online.
+  if (loadOk) adoptGuestData(user);
+  // 아직 못 보낸 것을 불러온 것 위에 얹음. 다시 열어도 방금 한 일이 그대로 보임
   applyPendingOverlay(user.id);
-  if (loadOk && adoptGuestData(user)) applyPendingOverlay(user.id);
   appState.isCloudLoaded = true;
   cacheData();
+  remember();
   checkDayRollover();
   window.dispatchEvent(new CustomEvent('tomato:cloud-loaded'));
-  if (loadOk) flushPendingWrites();
+  if (!loadOk) return;
+  if (hasPending(user.id)) flushPendingWrites();
+  else clearSyncFailure();
+}
+
+// 마지막으로 불러왔거나 대기열에 적은 할 일. id마다 그때의 내용
+// 지금 목록과 견주어 이 기기에서 고친 것과 지운 것만 골라냄
+let known = new Map();
+let knownSession = '';
+function remember() {
+  known = new Map(appState.tasks.map(t => [t.id, JSON.stringify(t)]));
+  knownSession = sessionKey(appState.session);
+}
+
+// 서버에 저장되는 칸만 견줌. 흐르는 동안의 남은 시간은 끝나는 시각에서 나오므로 뺌
+function sessionKey(session) {
+  const { updated_at, remaining_seconds, ...row } = sessionRepo.sessionToDb('', session);
+  return JSON.stringify([row, session.isRunning ? 0 : remaining_seconds]);
 }
 
 // 오프라인으로 열었을 때 보여 줄 마지막 목록. 손님은 원래 기기에 저장하므로 필요 없음
@@ -105,73 +127,85 @@ function cacheData() {
 // 로그인 전에 이 기기에서 만든 할 일과 기록을 로그인한 계정으로 옮김. 기기 쪽은 비워서 한 번만 옮겨짐
 // 바로 보내지 않고 대기열에 넣음. 할 일이 먼저 들어가야 기록이 그 할 일을 가리킬 수 있음
 function adoptGuestData(user) {
-  if (user.isGuest) return false;
+  if (user.isGuest) return;
   const guest = readGuest();
-  if (!guest.tasks.length && !guest.history.length) return false;
+  if (!guest.tasks.length && !guest.history.length) return;
 
   const have = new Set(appState.tasks.map(t => t.id));
-  setPendingSnapshot(user.id, 'tasks', [...appState.tasks, ...guest.tasks.filter(t => !have.has(t.id))]);
+  queueTasks(user.id, guest.tasks.filter(t => !have.has(t.id)), []);
   guest.history.forEach(h => addPendingHistoryAppend(user.id, h));
   const session = sessionRepo.getLocalCache(GUEST_ID);
-  if (session.mode !== 'idle' && appState.session.mode === 'idle') setPendingSnapshot(user.id, 'session', session);
+  if (session.mode !== 'idle' && appState.session.mode === 'idle') setPendingSnapshot(user.id, 'session', { ...session, savedAt: Date.now() });
   clearGuest();
   sessionRepo.saveSession(GUEST_ID, {});
-  return true;
 }
 
-// Overlay unsynced local edits (offline-first): pending wins over just-loaded
-// remote, so the user keeps seeing their own most recent work after a reload.
 function applyPendingOverlay(userId) {
   const pending = readPending(userId);
-  if (pending.tasks) {
-    // 목록을 다 못 불러온 채 저장한 것이면 서버 쪽 할 일과 합침
-    const mine = new Set(pending.tasks.map(t => t.id));
-    appState.tasks = pending.tasksPartial ? [...pending.tasks, ...appState.tasks.filter(t => !mine.has(t.id))] : pending.tasks;
+  const mine = new Map((pending.tasks || []).map(t => [t.id, t]));
+  const gone = new Set(pending.deletedTasks);
+  appState.tasks = appState.tasks.filter(t => !gone.has(t.id)).map(t => mine.get(t.id) || t);
+  const have = new Set(appState.tasks.map(t => t.id));
+  mine.forEach((t, id) => { if (!have.has(id)) appState.tasks.push(t); });
+
+  if (pending.session) {
+    const { savedAt = 0, ...session } = pending.session;
+    // 그 뒤에 다른 기기에서 시작하거나 멈췄으면 그쪽을 따름
+    if (appState.session.updatedAt > savedAt) clearPendingEntity(userId, 'session');
+    else appState.session = { ...appState.session, ...session };
   }
-  if (pending.session) appState.session = { ...appState.session, ...pending.session };
-  if (Array.isArray(pending.historyAppends) && pending.historyAppends.length) {
-    const seen = new Set(appState.history.map(h => h.completionKey));
-    pending.historyAppends.forEach((item) => {
-      if (!seen.has(item.completionKey)) appState.history.push(item);
-    });
-  }
+
+  const records = new Map(appState.history.map(h => [h.completionKey, h]));
+  (pending.historyAppends || []).forEach((item) => {
+    const saved = records.get(item.completionKey);
+    if (!saved) appState.history.push(item);
+    else if (item.reflection != null) saved.reflection = item.reflection;
+  });
+  Object.entries(pending.memos || {}).forEach(([key, memo]) => {
+    if (records.has(key)) records.get(key).reflection = memo;
+  });
 }
 
-// Replay every queued write to remote. Runs when connectivity returns (online
-// event), after a successful cloud load, and on the manual retry affordance.
-let isFlushing = false;
-export async function flushPendingWrites() {
+// 대기열에 적힌 것을 하나씩 보내고, 저장된 것만 대기열에서 지움
+// 고칠 때마다, 불러온 뒤, 다시 연결됐을 때, 「다시 시도」를 눌렀을 때 부름
+let queued = null;
+export function flushPendingWrites() {
   const user = getRuntimeUser();
-  if (!user || isFlushing) return;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-  const pending = readPending(user.id);
-  isFlushing = true;
-  try {
-    if (pending.tasks) {
-      const tasks = pending.tasksPartial ? appState.tasks : pending.tasks;
-      const ok = await trackWrite(taskRepo.saveTasks(user.id, tasks, { prune: appState.isListComplete }));
-      if (ok !== false) { clearPendingEntity(user.id, 'tasks'); clearPendingEntity(user.id, 'tasksPartial'); }
+  if (!user || user.isGuest || !hasPending(user.id)) return Promise.resolve();
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return Promise.resolve();
+  // 아직 시작하지 않은 보내기가 있으면 거기에 함께 실림
+  queued ??= trackWrite(enqueue(() => { queued = null; return sendPending(); }));
+  return queued;
+}
+
+async function sendPending() {
+  const user = getRuntimeUser();
+  if (!user || user.isGuest) return true;
+  const { tasks, deletedTasks, session, historyAppends = [], memos = {} } = readPending(user.id);
+  let allSaved = true;
+  const send = async (part, run) => {
+    try {
+      if ((await run()) === false) throw new Error('rejected');
+      settlePending(user.id, part);
+    } catch (err) {
+      // 하나가 거절돼도 나머지는 마저 보냄
+      console.error('Sync write failed:', err);
+      allSaved = false;
     }
-    if (pending.session) {
-      const ok = await trackWrite(sessionRepo.saveSession(user.id, pending.session));
-      if (ok !== false) clearPendingEntity(user.id, 'session');
-    }
-    if (Array.isArray(pending.historyAppends) && pending.historyAppends.length) {
-      let allOk = true;
-      for (const item of pending.historyAppends) {
-        const ok = await trackWrite(historyRepo.appendHistory(user.id, item));
-        if (ok === false) allOk = false;
-      }
-      if (allOk) clearPendingHistoryAppends(user.id);
-    }
-  } finally {
-    isFlushing = false;
+  };
+  // 할 일이 먼저 들어가야 세션과 기록이 그 할 일을 가리킬 수 있음
+  if (tasks || deletedTasks) await send({ tasks, deletedTasks }, () => taskRepo.saveTasks(user.id, tasks || [], deletedTasks || []));
+  if (session) await send({ session }, () => sessionRepo.saveSession(user.id, session));
+  for (const item of historyAppends) await send({ historyAppends: [item] }, () => historyRepo.appendHistory(user.id, item));
+  for (const [key, reflection] of Object.entries(memos)) {
+    await send({ memos: { [key]: reflection } }, () => historyRepo.updateHistoryItem(user.id, key, { reflection }));
   }
+  return allSaved;
 }
 
 if (typeof window !== 'undefined') {
-  // 목록을 못 불러온 채 열려 있었으면 다시 불러오고, 아니면 밀린 것만 보냄
-  window.addEventListener('online', () => (appState.isListComplete ? flushPendingWrites() : loadCloudState()));
+  // 끊긴 사이 다른 기기에서 바뀐 것을 먼저 받고, 그 위에 이 기기의 것을 얹어 보냄
+  window.addEventListener('online', () => loadCloudState());
 }
 
 export function saveLang() {
@@ -183,41 +217,50 @@ export async function reloadForCurrentUser() {
   syncedWidgetUser = null;
   appState.auth.user = (await getCurrentUser()) || guestUser();
   appState.isListComplete = false;
+  // 앞사람의 목록이 다음 사람의 자리에 저장되지 않게 비움
+  appState.isCloudLoaded = false;
+  appState.tasks = [];
+  appState.history = [];
+  remember();
   await loadCloudState();
   window.dispatchEvent(new CustomEvent('tomato:userchange'));
 }
 
-// Day rollover check: if todayDate doesn't match, reset pomodoro count
+// 로그아웃할 때 이 기기에 남은 목록을 지움. 아직 못 보낸 것은 다음에 로그인하면 보내도록 남김
+export function forgetDeviceCopy(userId) {
+  removeKey(cacheKey(userId));
+}
+
+// 날짜가 지난 할 일을 missed로 표시하고, 날이 바뀌었으면 오늘 횟수를 처음부터 셈
+// 표시는 날짜만 보면 언제든 다시 알 수 있어 서버에 보내지 않음. 보내면 다른 기기에서 끝낸 할 일을 덮어씀
 export function checkDayRollover() {
   if (!appState.auth.user) return;
   const today = getTodayStr();
+  appState.tasks.forEach(t => {
+    if (t.id === appState.session.activeTaskId && appState.session.mode !== 'idle') return;
+    if (t.targetDate < today && (t.status === 'active' || t.status === 'open')) {
+      t.status = 'missed';
+      if (known.has(t.id)) known.set(t.id, JSON.stringify(t));
+    }
+  });
   if (appState.session.todayDate !== today) {
     appState.session.pomodoroCount = 0;
     appState.session.todayDate = today;
-    // 날짜가 지난 할 일만 missed로 바꿈. 오늘과 앞으로 할 일은 그대로 둠
-    appState.tasks.forEach(t => {
-      if (t.id === appState.session.activeTaskId && appState.session.mode !== 'idle') return;
-      if (t.targetDate < today && (t.status === 'active' || t.status === 'open')) {
-        t.status = 'missed';
-      }
-    });
-    saveTasks();
     saveSession();
   }
 }
 
-// --- Persistence ---
-// These are fire-and-forget. Each remote write is tracked (for the sync badge)
-// and, on failure, the payload is persisted to localStorage so it survives a
-// reload and can be replayed once connectivity returns (see pendingWrites).
+// --- 저장 ---
+// 부른 쪽은 기다리지 않음. 로그인한 사용자의 것은 먼저 대기열에 적고 보냄
 
 // 쓰기를 부른 순서대로 하나씩 보냄
 // 한꺼번에 보내면 먼저 멈추고 나중에 다시 시작한 것이 거꾸로 도착하거나, 할 일보다 그 할 일을 가리키는 세션이 먼저 도착해 거절됨
 let lastWrite = Promise.resolve();
-let writeCount = 0;
+// 고치거나 저장이 끝날 때마다 늘어남. 불러오는 사이 바뀐 것이 있는지 알아내는 데 씀
+let changeCount = 0;
 function enqueue(run) {
-  writeCount += 1;
-  const done = lastWrite.then(run);
+  changeCount += 1;
+  const done = lastWrite.then(run).finally(() => { changeCount += 1; });
   lastWrite = done.catch(() => {});
   return done;
 }
@@ -225,30 +268,22 @@ function enqueue(run) {
 // 보내던 것이 모두 끝날 때까지 기다림. 로그아웃하기 전에 씀
 export const settleWrites = () => lastWrite;
 
-// Wrap an idempotent full-state save: queue the snapshot on failure, clear it
-// on success.
-function persistedSnapshotWrite(userId, entity, snapshot, run) {
-  trackWrite(enqueue(run)).then((ok) => {
-    if (ok === false) {
-      setPendingSnapshot(userId, entity, snapshot);
-      if (entity === 'tasks' && !appState.isListComplete) setPendingSnapshot(userId, 'tasksPartial', true);
-    } else {
-      clearPendingEntity(userId, entity);
-      if (entity === 'tasks') clearPendingEntity(userId, 'tasksPartial');
-    }
-  });
-}
-
 export function saveTasks() {
   const user = getRuntimeUser();
   if (!user) return;
-  // Never let an empty list wipe remote tasks before the cloud state has loaded.
+  // 불러오기 전의 빈 목록이 이 기기에 있던 손님 목록을 덮지 않게 함
   if (shouldSkipTaskPersist({ isCloudLoaded: appState.isCloudLoaded, taskCount: appState.tasks.length })) return;
   normalizeTaskIds(appState.tasks, { session: appState.session });
-  const snapshot = appState.tasks.map(t => ({ ...t }));
   cacheData();
-  const prune = appState.isListComplete;
-  persistedSnapshotWrite(user.id, 'tasks', snapshot, () => taskRepo.saveTasks(user.id, snapshot, { prune }));
+  if (user.isGuest) trackWrite(taskRepo.saveTasks(user.id, appState.tasks.map(t => ({ ...t }))));
+  else {
+    const now = new Set(appState.tasks.map(t => t.id));
+    const changed = appState.tasks.filter(t => known.get(t.id) !== JSON.stringify(t));
+    queueTasks(user.id, changed, [...known.keys()].filter(id => !now.has(id)));
+    changeCount += 1;
+    flushPendingWrites();
+  }
+  known = new Map(appState.tasks.map(t => [t.id, JSON.stringify(t)]));
   broadcastSync('tasks', appState.tasks);
 }
 
@@ -256,29 +291,30 @@ export function appendHistoryItem(item) {
   appState.history.push(item);
   cacheData();
   const user = getRuntimeUser();
-  if (user) {
-    // History append is incremental; queue the item itself (replayed idempotently
-    // via completion_key dedup) instead of a snapshot.
-    trackWrite(enqueue(() => historyRepo.appendHistory(user.id, item))).then((ok) => {
-      if (ok === false) addPendingHistoryAppend(user.id, item);
-    });
+  if (user?.isGuest) trackWrite(historyRepo.appendHistory(user.id, item));
+  else if (user) {
+    addPendingHistoryAppend(user.id, item);
+    changeCount += 1;
+    flushPendingWrites();
   }
   broadcastSync('history-append', item);
 }
 
-export function updateHistoryReflection(historyId, reflection) {
-  const item = appState.history.find(h => h.id === historyId);
-  if (item) {
-    item.reflection = reflection;
-    const user = getRuntimeUser();
-    if (user) {
-      const waiting = (readPending(user.id).historyAppends || []).some(h => h.completionKey === item.completionKey);
-      // 아직 못 보낸 기록이면 메모를 붙여 함께 보냄
-      if (waiting) addPendingHistoryAppend(user.id, item);
-      else trackWrite(enqueue(() => historyRepo.updateHistoryItem(user.id, item.completionKey, { reflection })));
-    }
-    broadcastSync('history-update', { id: historyId, reflection });
+// 기록의 id는 서버에서 다시 불러오면 바뀜. completionKey를 받아 찾음
+export function updateHistoryReflection(key, reflection) {
+  const item = appState.history.find(h => h.completionKey === key || h.id === key);
+  if (!item) return false;
+  item.reflection = reflection;
+  cacheData();
+  const user = getRuntimeUser();
+  if (user?.isGuest) trackWrite(historyRepo.updateHistoryItem(user.id, item.completionKey, { reflection }));
+  else if (user) {
+    queueMemo(user.id, item);
+    changeCount += 1;
+    flushPendingWrites();
   }
+  broadcastSync('history-update', { completionKey: item.completionKey, reflection });
+  return true;
 }
 
 export function saveHistory() {
@@ -311,9 +347,21 @@ export function saveSession() {
     lastCompletedEnd: appState.session.lastCompletedEnd,
     lastBreakEndedAt: appState.session.lastBreakEndedAt || 0,
     completionKey: appState.session.completionKey || null,
-    completedHistoryId: appState.session.completedHistoryId || null
+    completedHistoryId: appState.session.completedHistoryId || null,
+    title: appState.session.title || null
   };
-  persistedSnapshotWrite(user.id, 'session', payload, () => sessionRepo.saveSession(user.id, payload));
+  if (user.isGuest) trackWrite(sessionRepo.saveSession(user.id, payload));
+  else {
+    sessionRepo.saveLocalCache(user.id, payload);
+    const key = sessionKey(payload);
+    // 고른 날짜만 바뀌었으면 보내지 않음. 보내면 다른 기기에서 하던 집중을 옛 상태로 덮어씀
+    if (key !== knownSession) {
+      knownSession = key;
+      setPendingSnapshot(user.id, 'session', { ...payload, savedAt: Date.now() });
+      changeCount += 1;
+      flushPendingWrites();
+    }
+  }
   broadcastSync('session', payload);
 }
 
@@ -380,6 +428,7 @@ function applySync(data) {
   let changed = false;
   if (data.type === 'tasks') {
     appState.tasks = data.payload;
+    remember();
     changed = true;
   } else if (data.type === 'history') {
     appState.history = data.payload;
@@ -390,7 +439,7 @@ function applySync(data) {
       changed = true;
     }
   } else if (data.type === 'history-update') {
-    const item = appState.history.find(h => h.id === data.payload.id);
+    const item = appState.history.find(h => h.completionKey === data.payload.completionKey);
     if (item) {
       item.reflection = data.payload.reflection;
       changed = true;
@@ -398,6 +447,7 @@ function applySync(data) {
 
   } else if (data.type === 'session') {
     Object.assign(appState.session, data.payload);
+    remember();
     changed = true;
   }
   if (changed) {
@@ -433,8 +483,7 @@ export function claimLegacyDataForCurrentUser() {
   if (legacyHistory && appState.history.length === 0) {
     const parsedHistory = safeParse(legacyHistory, []);
     if (parsedHistory.length > 0) {
-      appState.history = parsedHistory;
-      saveHistory();
+      parsedHistory.forEach((item, i) => appendHistoryItem({ ...item, completionKey: item.completionKey || `legacy_${item.id ?? i}` }));
       copied = true;
     }
   }

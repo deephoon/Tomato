@@ -1,15 +1,17 @@
 import {
   appState, saveTasks, saveSession, getActiveTask, saveLang, updateHistoryReflection,
-  claimLegacyDataForCurrentUser, reloadForCurrentUser, flushPendingWrites, checkDayRollover, settleWrites
+  claimLegacyDataForCurrentUser, reloadForCurrentUser, loadCloudState, settleWrites, forgetDeviceCopy
 } from './state.js';
 import { getTodayStr } from './utils/dateTime.js';
 import { initSyncService } from './services/sync.service.js';
 import { processQueue } from './services/offlineQueue.service.js';
 import { queryArchive } from './services/archiveQuery.service.js';
 import { recoverSession } from './services/sessionRecovery.service.js';
-import { formatTime, startFocus, pauseSession, resumeSession, completeFocus, startBreak, resetSession, getModeDurationSeconds } from './timer.js';
+import {
+  formatTime, startFocus, pauseSession, resumeSession, completeFocus, startBreak, resetSession, getModeDurationSeconds, plannedFocusSeconds
+} from './timer.js';
 import { dict } from './i18n.js';
-import { signUpWithEmail, signInWithEmail, signOut } from './supabase/auth.service.js';
+import { signUpWithEmail, signInWithEmail, signOut, onAuthStateChange } from './supabase/auth.service.js';
 import { getAuthRedirectTo, normalizeEmail, validateAuthInput } from './services/authValidation.service.js';
 import { getNextFocusCandidate } from './services/focusFlow.service.js';
 import { syncWidgetState } from './services/widgetSync.service.js';
@@ -23,6 +25,7 @@ import { generateUuid } from './utils/id.js';
 import { openWidget, updateWidget, isWidgetOpen } from './widget/pip.js';
 import { generateSubdivisionBlocks } from './services/subdivide.service.js';
 import { getSyncStatus, clearSyncFailure } from './services/syncStatus.service.js';
+import { hasPending } from './services/pendingWrites.service.js';
 import {
   secondsOf, getTotalFocusMinutes, getDailyMinutes, getReturnCount, getActiveDaysThisWeek, getThisWeek
 } from './services/historyInsight.service.js';
@@ -82,7 +85,9 @@ const clockText = (date) => fmt(date, { hour: 'numeric', minute: '2-digit' });
 function dayName(date) {
   if (date === getTodayStr()) return t('today');
   if (date === shiftDate(getTodayStr(), 1)) return t('tomorrow');
-  return fmt(parseDate(date), { month: 'long', day: 'numeric' });
+  // 해가 다르면 연도까지 보여 줌. 12월에 적은 「1월 3일」이 언제인지 알 수 있게 함
+  const year = date.slice(0, 4) === getTodayStr().slice(0, 4) ? {} : { year: 'numeric' };
+  return fmt(parseDate(date), { ...year, month: 'long', day: 'numeric' });
 }
 const longDay = (date) => fmt(parseDate(date), { month: 'long', day: 'numeric', weekday: 'long' });
 function timeText(time) {
@@ -127,6 +132,7 @@ function updateI18nDOM() {
 // 화면 바꾸기
 // ==========================================
 function showView(name) {
+  if (name !== 'focus') saveStageMemo();
   currentView = name;
   Object.entries(views).forEach(([key, el]) => show(el, key === name));
   document.querySelectorAll('.tab[data-go]').forEach((tab) => {
@@ -201,11 +207,13 @@ function renderQuick() {
   if (busy()) line = t('quickBusy');
   else if (read.keepFirst) {
     const when = [dayName(read.date), timeText(read.time)].filter(Boolean).join(' ');
-    line = t('quickLater', { when, min: minutes(read.focusMinutes) });
+    line = t('quickLater', { when, title: read.title, min: minutes(read.focusMinutes) });
   } else {
     const end = new Date(Date.now() + read.focusMinutes * 60000);
     line = t('quickEnds', { min: minutes(read.focusMinutes), rest: minutes(rest), time: clockText(end) });
     if (!input.value.trim() && lastTitle()) line = `${t('quickAgain', { title: lastTitle() })} ${line}`;
+    // 글에서 시간을 떼어 냈으면 남은 제목을 보여 줌. 잘못 읽었을 때 시작하기 전에 알 수 있음
+    else if (read.title !== input.value.trim().replace(/\s+/g, ' ')) line = t('quickTitled', { title: read.title, line });
   }
   setText($('quick-read'), line);
 
@@ -225,7 +233,7 @@ function newTask({ title, focusMinutes, breakMinutes, date, time }) {
     timeLabel: time || '',
     targetDate: date,
     createdAt: Date.now(),
-    order: appState.tasks.length
+    order: 1 + Math.max(-1, ...appState.tasks.map((task) => task.order || 0))
   };
   appState.tasks.push(task);
   return task;
@@ -310,7 +318,7 @@ function renderHome() {
   const list = tasksOn(today);
   setHTML($('today-list'), !appState.isCloudLoaded
     ? `<li class="none">${t('loading')}</li>`
-    : list.map(taskRow).join('') || `<li class="none">${t('todayNone')}</li>`);
+    : list.map(taskRow).join('') || `<li class="none">${t(appState.isListComplete ? 'todayNone' : 'todayUnknown')}</li>`);
 
   const todayMin = getTotalFocusMinutes(appState.history.filter((h) => h.date === today));
   const week = getActiveDaysThisWeek(appState.history, today);
@@ -365,18 +373,20 @@ function wake() {
   quietTimer = setTimeout(() => document.body.classList.add('is-quiet'), 3000);
 }
 
-const totalSeconds = () => getModeDurationSeconds(appState.session.mode, getActiveTask());
+const totalSeconds = () => (appState.session.mode === 'focus' ? plannedFocusSeconds() : getModeDurationSeconds('break', getActiveTask()));
+const spentSeconds = () => totalSeconds() - appState.session.remainingSeconds;
+// 다른 기기에서 할 일을 지웠어도 시작할 때의 제목을 보여 줌
+const activeTitle = () => getActiveTask()?.title || appState.session.title || '';
 
 function updateHUD() {
   const { mode, isRunning, remainingSeconds: left } = appState.session;
-  const task = getActiveTask();
   const isBreak = mode === 'break';
   const clock = formatTime(left);
   applyTimerVisualState({ focusScreen: views.focus, breakScreen: null }, appState.session);
   document.body.classList.toggle('is-paused', busy() && !isRunning);
 
   // 탭 제목만 봐도 남은 시간을 알 수 있음
-  document.title = busy() ? `${clock} ${isBreak ? t('restTitle') : task?.title || ''}`.trim() : t('docTitle');
+  document.title = busy() ? `${clock} ${isBreak ? t('restTitle') : activeTitle()}`.trim() : t('docTitle');
   const live = $('btn-live');
   show(live, busy() && currentView !== 'focus');
   setText(live, clock);
@@ -394,8 +404,14 @@ function updateHUD() {
     else if (!isRunning && left > 0) note = t('paused');
     setText($('stage-note'), note);
     const isLong = isBreak && appState.session.pomodoroCount > 0 && appState.session.pomodoroCount % 4 === 0;
-    setText($('stage-title'), isBreak ? (isLong ? t('restLong') : t('restTitle')) : task?.title || '');
+    setText($('stage-title'), isBreak ? (isLong ? t('restLong') : t('restTitle')) : activeTitle());
     show($('stage-memo'), !!record);
+    if (record && memoFor !== record.completionKey) {
+      // 다른 탭에서 새 휴식이 시작됨. 적던 글은 앞 기록에 저장하고 칸을 비움
+      saveStageMemo();
+      memoFor = record.completionKey;
+      $('stage-memo-input').value = '';
+    }
 
     setText($('btn-pause'), t(isRunning ? 'btnPause' : 'btnResume'));
     setText($('btn-finish'), t(isBreak ? 'btnSkipRest' : 'btnComplete'));
@@ -416,12 +432,9 @@ function togglePause() {
 function finishNow() {
   if (appState.session.mode === 'break') { leaveBreak(); return; }
   if (appState.session.mode !== 'focus') return;
-  const spent = totalSeconds() - appState.session.remainingSeconds;
-  if (spent < 60) {
+  if (spentSeconds() < 60) {
     // 잘못 누른 시작이 기록으로 남지 않게 함
-    const task = getActiveTask();
-    if (task) task.status = 'open';
-    saveTasks();
+    reopenActive();
     resetSession();
     syncWidgetState();
     showView('home');
@@ -432,8 +445,13 @@ function finishNow() {
   completeFocus({ completionType: 'manual_complete' });
 }
 
+function reopenActive() {
+  const task = getActiveTask();
+  if (task) task.status = 'open';
+  saveTasks();
+}
+
 function enterBreak() {
-  $('stage-memo-input').value = '';
   startBreak();
   showView('focus');
   viewDirty.home = viewDirty.archive = viewDirty.calendar = true;
@@ -455,18 +473,22 @@ function leaveBreak() {
   (target || $('quick-title')).focus({ preventScroll: true });
 }
 
+// 입력칸이 어느 기록의 것인지, 그리고 아직 저장하지 않은 글이 어느 기록의 것인지
+// 저장한 뒤에는 unsavedMemo를 비움. 기록 화면에서 고친 메모를 칸에 남은 옛 글로 되돌리지 않게 함
+let memoFor = null;
+let unsavedMemo = null;
 function saveStageMemo() {
-  const input = $('stage-memo-input');
-  const text = input.value.trim();
-  const record = lastRecord();
-  // 휴식 화면에서 적은 것만 저장함. 지난 휴식에 적은 글이 다음 기록에 붙지 않게 함
-  if (appState.session.mode !== 'break' || !text || !record || record.reflection === text) return;
-  updateHistoryReflection(record.id, text);
+  const key = unsavedMemo;
+  const text = $('stage-memo-input').value.trim();
+  unsavedMemo = null;
+  if (!key || !text) return;
+  if (!updateHistoryReflection(key, text)) return;
   viewDirty.archive = true;
   toast(t('memoSaved'));
 }
 
 function onTimerEnd(e) {
+  if (leaving) return;
   const { mode, completionType } = e.detail || {};
   if (mode === 'break') {
     chime([523, 659]);
@@ -502,7 +524,7 @@ function openDone(record, wasAway) {
 function onDoneClose() {
   const record = lastRecord();
   const memo = $('done-memo').value.trim();
-  if (record && memo) updateHistoryReflection(record.id, memo);
+  if (record && memo) updateHistoryReflection(record.completionKey, memo);
   const task = getActiveTask();
   if (task) {
     task.status = $('done-check').checked ? 'done' : 'open';
@@ -520,6 +542,7 @@ function bindStage() {
   document.addEventListener('fullscreenchange', updateHUD);
   $('btn-notify').onclick = () => Notification.requestPermission().then(updateHUD);
   $('btn-live').onclick = () => showView('focus');
+  $('stage-memo-input').addEventListener('input', () => { unsavedMemo = memoFor; });
   $('stage-memo-input').addEventListener('change', saveStageMemo);
   $('stage-memo-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) e.target.blur(); });
   $('done-dialog').addEventListener('close', onDoneClose);
@@ -593,7 +616,7 @@ function notify(title, body) {
 // ==========================================
 function widgetSnapshot() {
   const { mode, remainingSeconds, isRunning } = appState.session;
-  return { mode, remaining: remainingSeconds, running: isRunning, title: getActiveTask()?.title || '', total: totalSeconds() };
+  return { mode, remaining: remainingSeconds, running: isRunning, title: activeTitle(), total: totalSeconds() };
 }
 function requestWidget() {
   openWidget({
@@ -781,6 +804,12 @@ function deleteTask() {
 
 function bindEdit() {
   $('btn-split').onclick = () => toggleSplit($('btn-split').getAttribute('aria-expanded') !== 'true');
+  // 나누던 칸에서 Enter를 누르면 고친 내용대로 나눔. 그냥 두면 창 전체가 저장되며 나눈 내용이 사라짐
+  $('split').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.target.tagName !== 'INPUT') return;
+    e.preventDefault();
+    applySplit();
+  });
   $('btn-delete').onclick = deleteTask;
   $('btn-edit-close').onclick = () => $('edit-dialog').close();
   $('edit-dialog').addEventListener('close', onEditClose);
@@ -857,9 +886,9 @@ function onRecordClose() {
   if (!record) return;
   const memo = $('record-memo').value.trim();
   if (memo !== (record.reflection || '')) {
-    updateHistoryReflection(record.id, memo);
+    const saved = updateHistoryReflection(record.completionKey || record.id, memo);
     renderLog();
-    toast(t('memoSaved'));
+    if (saved) toast(t('memoSaved'));
   }
   const { returnValue } = $('record-dialog');
   if (returnValue === 'plan') goToDate(record.date);
@@ -920,6 +949,7 @@ async function onAuthSubmit(e) {
 
   authSay('');
   submit.disabled = true;
+  switching = true;
   submit.textContent = t(authMode === 'signup' ? 'authCreating' : 'authChecking');
   try {
     if (authMode === 'signup') {
@@ -941,18 +971,47 @@ async function onAuthSubmit(e) {
     authSay(dict.ko[key] ? key : 'authErrorGeneric');
   } finally {
     submit.disabled = false;
+    switching = false;
     updateAuthUI();
   }
 }
 
+// 이 탭에서 로그인하거나 나가는 중인지, 나가려고 집중을 끝내는 중인지
+let switching = false;
+let leaving = false;
 async function leaveAccount() {
-  // 보내던 것을 마저 저장한 뒤 나감. 진행 중인 집중은 이 기기에서 끝남
+  if (!navigator.onLine) { toast(t('signOutOffline')); return; }
+  const { id } = appState.auth.user;
+  switching = true;
+  if (busy() && appState.session.mode === 'focus') {
+    // 하던 집중은 여기까지를 기록으로 남김
+    leaving = true;
+    if (spentSeconds() < 60) reopenActive();
+    else completeFocus({ completionType: 'manual_complete' });
+    leaving = false;
+  }
+  saveStageMemo();
   resetSession();
+  // 보내던 것을 마저 저장한 뒤 나감
   await settleWrites();
   try { await signOut(); } catch (err) { console.error('Sign out failed:', err); }
   await reloadForCurrentUser();
+  switching = false;
   showView('home');
   renderAll();
+  if (appState.auth.user.isGuest) forgetDeviceCopy(id);
+  else toast(t('signOutOffline'));
+}
+
+// 다른 탭에서 로그인하거나 나갔으면 이 탭도 따라감
+function followAuth(event, session) {
+  if (event !== 'SIGNED_IN' && event !== 'SIGNED_OUT') return;
+  // Supabase는 이 함수가 끝나야 다음 요청을 받으므로 뒤로 미룸
+  setTimeout(() => {
+    const { user } = appState.auth;
+    if (!user || switching || (user.isGuest ? null : user.id) === (session?.user?.id ?? null)) return;
+    reloadForCurrentUser();
+  });
 }
 
 // 메일의 확인 링크가 잘못됐거나 기한이 지나면 Supabase가 주소 뒤에 #error=...를 붙여 돌려보냄
@@ -979,7 +1038,10 @@ function renderSyncStatus(status = getSyncStatus()) {
   const el = $('sync-status');
   // 저장이 잘 되고 있을 때는 알리지 않음
   show(el, status.tone === 'offline' || status.tone === 'error');
-  setText(el, t(status.key));
+  // 밀린 것이 없는데 실패했으면 불러오지 못한 것임
+  const { user } = appState.auth;
+  const loadOnly = status.key === 'syncFailed' && user && !user.isGuest && !hasPending(user.id);
+  setText(el, t(loadOnly ? 'loadFailed' : status.key));
   el.disabled = !status.actionable;
 }
 
@@ -1003,8 +1065,12 @@ function refresh() {
   recoverSession();
   renderAll();
   updateHUD();
-  // 새로고침해도 하던 집중이나 휴식 화면으로 돌아옴
+  const asking = document.querySelector('dialog[open]');
   if (firstLoad && busy()) showView('focus');
+  // 일찍 끝내고 쉴지 고르던 중에 새로고침했으면 그 창을 다시 엶
+  else if (firstLoad && !asking && appState.session.mode === 'focus' && lastRecord()) openDone(lastRecord());
+  // 다른 기기에서 끝낸 집중 화면에 00:00으로 멈춰 있지 않게 함
+  else if (!firstLoad && !asking && currentView === 'focus' && !busy()) showView('home');
   firstLoad = false;
 }
 let firstLoad = true;
@@ -1032,7 +1098,7 @@ function init() {
   };
   $('sync-status').onclick = () => {
     clearSyncFailure();
-    flushPendingWrites();
+    loadCloudState();
     processQueue();
   };
   window.addEventListener('tomato:sync-status', (e) => renderSyncStatus(e.detail));
@@ -1041,14 +1107,27 @@ function init() {
   // 다른 탭에서 시작하거나 끝낸 것을 따라감
   window.addEventListener('tomato-synced', (e) => {
     renderAll();
-    if (e.detail?.type === 'session' && currentView === 'focus' && !busy()) showView('home');
     updateHUD();
+    // 집중이 끝나고 휴식이 시작되는 사이에 화면이 바뀌지 않게 잠시 기다림
+    if (e.detail?.type === 'session' && currentView === 'focus' && !busy()) {
+      setTimeout(() => { if (currentView === 'focus' && !busy() && !document.querySelector('dialog[open]')) showView('home'); }, 400);
+    }
   });
+  let settling = false;
+  window.addEventListener('tomato:ended-elsewhere', async () => {
+    // 다시 불러와도 끝난 집중이 그대로면 정리할 곳이 이 기기뿐임
+    if (settling) { resetSession(); return; }
+    settling = true;
+    await loadCloudState();
+    settling = false;
+  });
+  onAuthStateChange(followAuth);
   // 새로고침으로 되찾은 집중도 끝날 때 소리가 나게 함
   document.addEventListener('pointerdown', primeSound, { once: true });
-  document.addEventListener('visibilitychange', () => {
+  document.addEventListener('visibilitychange', async () => {
     if (document.hidden) return;
-    checkDayRollover();
+    // 보지 않는 사이 다른 기기에서 바뀐 것을 먼저 받음. 날이 바뀐 것도 그 안에서 확인함
+    await loadCloudState();
     renderAll();
     updateHUD();
   });

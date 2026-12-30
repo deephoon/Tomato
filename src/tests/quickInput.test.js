@@ -26,6 +26,14 @@ describe('parseQuickInput', () => {
     expect(read('오늘의집 구경')).toEqual({ title: '오늘의집 구경' });
   });
 
+  it('거리 · 구절 · 이름에 든 숫자를 시간으로 읽지 않음', () => {
+    for (const text of ['수영 100m', '달리기 400m', '수영 50m', 'run 400m', 'Read chapter 3 m', '요한복음 3:16', '축구 분석 2:10', '3시 세끼 몰아보기', '12시 방향 배경 그리기', '9시 뉴스 요약']) {
+      expect(read(text)).toEqual({ title: text });
+    }
+    expect(read('내일 회의 3:30')).toEqual({ title: '회의', date: '2027-01-01', time: '15:30' });
+    expect(read('회의 14:00')).toEqual({ title: '회의', time: '14:00' });
+  });
+
   it('날짜 · 시각 · 시간을 함께 읽음', () => {
     expect(read('내일 오후 3시 회의 준비 45분')).toEqual({ title: '회의 준비', date: '2027-01-01', time: '15:00', focusMinutes: 45 });
     expect(read('모레 9:30 운동')).toEqual({ title: '운동', date: '2027-01-02', time: '09:30' });

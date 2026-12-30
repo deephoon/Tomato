@@ -133,10 +133,11 @@ Chrome과 Edge에서는 Document Picture-in-Picture로 다른 앱 위에 뜨는 
 
 - Supabase 테이블 영속화
 - Supabase Realtime 구독
-- polling fallback
+- 실시간 연결이 없으면 5초마다, 있어도 30초마다 다시 불러오기
 - BroadcastChannel 기반 같은 브라우저 탭/창 동기화
 - 오프라인 명령 큐 기반 재시도 구조
-- 실패한 원격 저장을 localStorage에 pending write로 보관
+- 바꾼 것을 먼저 localStorage 대기열에 적고, 서버에 저장된 것만 하나씩 지움
+- 할 일은 이 기기에서 고치거나 지운 것만 보냄. 다른 기기에서 만든 할 일은 건드리지 않음
 - 오프라인이거나 저장에 실패했을 때만 상태 표시
 - 저장 실패 상태에서 클릭으로 pending write 재시도
 
@@ -260,7 +261,8 @@ Tomato의 계층은 다음 흐름을 따릅니다.
 ```text
 appState 변경
 → saveTasks / saveSession / appendHistoryItem
-→ Supabase 저장
+→ 달라진 것만 대기열(localStorage)에 적음
+→ Supabase 저장, 저장된 것은 대기열에서 지움
 → BroadcastChannel 전파
 → tomato:statechange 이벤트
 → 현재 화면과 위젯 갱신
@@ -534,7 +536,7 @@ Tomato는 현재 **소규모 공개 베타가 가능한 개인 집중 리추얼 
 
 - 로그인/다중기기까지 포함한 E2E 확장
 - Supabase 운영 체크리스트
-- 동기화 충돌 방어
+- 두 기기에서 같은 할 일을 동시에 고쳤을 때의 처리 (지금은 나중에 저장한 쪽이 남음)
 - 실제 LLM 또는 AI 표현 정리
 
 제품을 한 문장으로 정리하면:

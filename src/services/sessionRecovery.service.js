@@ -1,5 +1,5 @@
 import { appState, saveSession } from '../state.js';
-import { completeFocus, resetSession, startTicking } from '../timer.js';
+import { completeFocus, resetSession, startTicking, stopTicking } from '../timer.js';
 
 export function recoverSession() {
   const user = appState.auth.user;
@@ -10,6 +10,8 @@ export function recoverSession() {
   const session = appState.session;
 
   if (session.mode === 'idle' || !session.isRunning) {
+    // 다른 기기에서 멈추거나 끝냈으면 이 기기의 시계도 세움
+    stopTicking();
     return { status: 'idle', message: 'Session was idle or paused' };
   }
 

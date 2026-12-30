@@ -28,7 +28,8 @@ describe('durable failed-write queue (state integration)', () => {
     vi.doMock('../repositories/session.repository.js', () => ({
       saveSession: saveSessionMock,
       getSession: vi.fn().mockResolvedValue({ mode: 'idle' }),
-      getLocalCache: vi.fn(() => ({}))
+      getLocalCache: vi.fn(() => ({})),
+      sessionToDb: (_, session) => ({ ...session })
     }));
     vi.doMock('../repositories/preference.repository.js', () => ({
       getPreferences: vi.fn().mockResolvedValue({ lang: 'en' }),

@@ -48,11 +48,15 @@ const RULES = [
   }],
   ['date', /(sun|mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?)day/, (now, m) => addDays(now, (WEEK_EN.indexOf(m[1].slice(0, 3).toLowerCase()) - now.getDay() + 7) % 7)],
   ['date', /(\d{1,2})월\s*(\d{1,2})일/, (now, m) => monthDay(now, +m[1], +m[2])],
-  ['time', /(오전|오후|아침|저녁|밤|새벽)?\s*(\d{1,2})시(?!간)(?:\s*(?:(\d{1,2})분|(반)))?/, (now, m) => clock(m[1], +m[2], m[4] ? 30 : +(m[3] || 0))],
-  ['time', /([01]?\d|2[0-3]):([0-5]\d)/, (now, m) => `${pad(+m[1])}:${m[2]}`],
+  // 「3시 세끼」 「12시 방향」 「9시 뉴스」는 시각이 아니라 이름임
+  ['time', /(오전|오후|아침|저녁|밤|새벽)?\s*(\d{1,2})시(?!간|\s*(?:세끼|방향|뉴스))(?:\s*(?:(\d{1,2})분|(반)))?/, (now, m) => clock(m[1], +m[2], m[4] ? 30 : +(m[3] || 0))],
+  // 끝에 적은 1~6시는 「요한복음 3:16」이나 「2:10」 같은 길이일 수 있어 날짜와 함께 적었을 때만 읽음
+  ['time', /([01]?\d|2[0-3]):([0-5]\d)/, (now, m, { out, tail }) => (tail && +m[1] < 7 && !out.date ? null : clock(null, +m[1], +m[2]))],
   ['time', /(?:at\s+)?(\d{1,2})(?::([0-5]\d))?\s*(am|pm)/, (now, m) => clock(m[3], +m[1], +(m[2] || 0))],
   ['focusMinutes', /(\d)시간(?:\s*(?:(\d{1,2})분|(반)))?(?:간|만|동안)?/, (now, m) => clampFocus(m[1] * 60 + (m[3] ? 30 : +(m[2] || 0))), true],
-  ['focusMinutes', /(\d{1,3})\s*(?:분(?:간|만|동안)?|min(?:ute)?s?|m)/, (now, m) => (+m[1] ? clampFocus(m[1]) : null), true]
+  ['focusMinutes', /(\d{1,3})\s*(?:분(?:간|만|동안)?|min(?:ute)?s?)/, (now, m) => (+m[1] ? clampFocus(m[1]) : null), true],
+  // m은 거리일 수 있음. 한글과 함께 적은 「수영 100m」와 90이 넘는 값은 읽지 않음
+  ['focusMinutes', /(\d{1,2})m/, (now, m, { raw }) => (+m[1] && +m[1] <= 90 && !/[가-힣]/.test(raw) ? +m[1] : null), true]
 ];
 
 // 돌려주는 값: { title, focusMinutes?, date?, time? }. 읽지 못한 것은 담기지 않음
@@ -67,7 +71,7 @@ export function parseQuickInput(text, now = new Date()) {
       const tail = rest.match(new RegExp(`(?:^|\\s)${shape.source}(?:에)?$`, 'i'));
       const head = !tail && !endOnly && rest.match(new RegExp(`^${shape.source}(?:에)?(?=\\s|$)`, 'i'));
       const hit = tail || head;
-      const value = hit && read(now, hit);
+      const value = hit && read(now, hit, { out, tail, raw });
       if (!value) continue;
       out[key] = value;
       rest = (tail ? rest.slice(0, hit.index) : rest.slice(hit[0].length)).trim();

@@ -6,6 +6,9 @@ let pollInterval = null;
 let isRealtimeActive = false;
 
 const POLL_MS = 5000;
+// 실시간 연결이 됐다고 해도 서버 설정에 따라 변경이 오지 않을 수 있어 30초마다는 직접 확인함
+const SAFETY_MS = 30000;
+let lastPoll = 0;
 
 export function initSyncService() {
   window.addEventListener('tomato:auth-ready', startSync);
@@ -76,13 +79,9 @@ function startPolling() {
     // 보고 있지 않은 탭은 다시 불러오지 않음
     if (!getRuntimeUser() || document.hidden) return;
     
-    // We just call loadCloudState which re-fetches everything and updates the UI if things changed.
-    // However, loadCloudState might be too heavy to do every 2 seconds.
-    // So we'll implement a lightweight session fetch for polling.
-    // Wait, the requirement says "polling fallback". If realtime is active, we don't poll.
-    if (!isRealtimeActive) {
-      await loadCloudState();
-    }
+    if (isRealtimeActive && Date.now() - lastPoll < SAFETY_MS) return;
+    lastPoll = Date.now();
+    await loadCloudState();
   }, POLL_MS);
 }
 

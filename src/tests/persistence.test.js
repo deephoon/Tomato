@@ -16,6 +16,10 @@ function fakeSupabase() {
     if (op === 'update') { db[table].filter(hit).forEach((r) => Object.assign(r, body)); return { error: null }; }
     for (const row of [].concat(body)) {
       if (table === 'focus_history' && !row.target_date) return { error: { code: '23502', message: 'target_date' } };
+      // 가리키는 할 일이 없거나 같은 기록이 이미 있으면 거절함
+      const task = row.task_id || row.active_task_id;
+      if (task && !db.focus_tasks.some((t) => t.id === task)) return { error: { code: '23503', message: 'foreign key' } };
+      if (table === 'focus_history' && db.focus_history.some((h) => h.completion_key === row.completion_key)) return { error: { code: '23505', message: 'duplicate' } };
       if (table === 'current_sessions' && !Number.isInteger(row.remaining_seconds)) return { error: { code: '22P02', message: 'integer' } };
       const old = db[table].find((r) => (row.id ? r.id === row.id : table !== 'focus_history' && r.user_id === row.user_id));
       if (old) Object.assign(old, row);
@@ -33,7 +37,7 @@ function fakeSupabase() {
         filters.push((r) => r[k] === v);
         return q;
       },
-      not: (k, _in, list) => { filters.push((r) => !list.includes(r[k])); return q; },
+      in: (k, list) => { filters.push((r) => list.includes(r[k])); return q; },
       maybeSingle: () => q.then((r) => ({ ...r, data: r.data?.[0] ?? null })),
       then: (ok, no) => Promise.resolve().then(() => run(table, op, body, filters)).then(ok, no)
     };
@@ -150,6 +154,113 @@ describe('저장과 불러오기', () => {
     await settle();
     await settle();
     expect(db.focus_tasks.map((t) => t.title).sort()).toEqual(['보고서', '오프라인에서 더함'].sort());
+  });
+
+  const PHONE = '44444444-4444-4444-8444-444444444444';
+  const pendingKey = `tomato_pending_${USER}`;
+  const titles = () => db.focus_tasks.map((t) => t.title).sort();
+
+  it('예전 버전이 남긴 목록으로 서버의 할 일을 지우지 않음', async () => {
+    db.focus_tasks.push(row());
+    localStorage.setItem(pendingKey, JSON.stringify({ tasks: [{ id: PHONE, title: '오프라인에서 적은 일', targetDate: '2026-04-20', status: 'open' }] }));
+    await boot();
+    await settle();
+    expect(titles()).toEqual(['보고서', '오프라인에서 적은 일'].sort());
+
+    localStorage.setItem(pendingKey, JSON.stringify({ tasks: [] }));
+    await boot();
+    await settle();
+    expect(db.focus_tasks).toHaveLength(2);
+  });
+
+  it('옛 목록을 보던 기기에서 고쳐도 다른 기기의 할 일과 완료 표시는 그대로임', async () => {
+    db.focus_tasks.push(row(), row({ id: USER, title: '회의', task_order: 1 }));
+    const app = await boot();
+    db.focus_tasks.push(row({ id: PHONE, title: '휴대폰에서 더함', task_order: 2 }));
+    db.focus_tasks[1].status = 'done';
+    app.appState.tasks[0].title = '보고서 고침';
+    app.saveTasks();
+    await settle();
+    expect(titles()).toEqual(['보고서 고침', '회의', '휴대폰에서 더함'].sort());
+    expect(db.focus_tasks[1].status).toBe('done');
+  });
+
+  it('지운 할 일은 서버에서도 지워지고, 되돌리면 다시 생김', async () => {
+    db.focus_tasks.push(row(), row({ id: USER, title: '회의', task_order: 1 }));
+    const app = await boot();
+    const [task] = app.appState.tasks.splice(0, 1);
+    app.saveTasks();
+    await settle();
+    expect(titles()).toEqual(['회의']);
+    app.appState.tasks.unshift(task);
+    app.saveTasks();
+    await settle();
+    expect(titles()).toEqual(['보고서', '회의']);
+  });
+
+  it('보내기 전에 탭을 닫아도 다음에 열 때 저장됨', async () => {
+    const app = await boot();
+    db.down = true;
+    app.appState.tasks.push({ id: PHONE, title: '적고 바로 닫음', targetDate: '2026-04-20', status: 'open' });
+    app.saveTasks();
+    expect(JSON.parse(localStorage.getItem(pendingKey)).tasks).toHaveLength(1);
+    db.down = false;
+    await boot();
+    await settle();
+    expect(titles()).toEqual(['적고 바로 닫음']);
+    expect(localStorage.getItem(pendingKey)).toBeNull();
+  });
+
+  it('지워진 할 일의 기록도 저장되고, 함께 밀려 있던 기록의 메모도 남음', async () => {
+    const old = (key, taskId, title) => ({ id: `h_${key}`, taskId, title, focusMinutes: 25, breakMinutes: 5, plannedSeconds: 1500, actualSeconds: 1500, completedAt: Date.now(), date: '2026-04-20', completionType: 'completed', completionKey: key });
+    db.focus_tasks.push(row());
+    localStorage.setItem(pendingKey, JSON.stringify({ historyAppends: [old('k1', PHONE, '지운 일'), old('k2', TASK, '보고서')] }));
+    const app = await boot();
+    app.updateHistoryReflection('k2', '절반 씀');
+    await settle();
+    await settle();
+    expect(db.focus_history.map((h) => [h.title, h.task_id, h.reflection])).toEqual([['지운 일', null, null], ['보고서', TASK, '절반 씀']]);
+    expect(localStorage.getItem(pendingKey)).toBeNull();
+  });
+
+  it('연결이 끊긴 동안 적은 메모는 다시 연결되면 저장됨', async () => {
+    db.focus_history.push({ id: PHONE, user_id: USER, title: '보고서', target_date: '2026-04-20', completed_at: '2026-04-20T01:00:00Z', completion_key: 'k', reflection: null });
+    const app = await boot();
+    db.down = true;
+    expect(app.updateHistoryReflection('k', '연결 없이 적음')).toBe(true);
+    await settle();
+    expect(db.focus_history[0].reflection).toBeNull();
+    db.down = false;
+    window.dispatchEvent(new Event('online'));
+    await settle();
+    await settle();
+    expect(db.focus_history[0].reflection).toBe('연결 없이 적음');
+  });
+
+  it('쉬고 있던 기기에서 날짜를 넘겨 보아도 다른 기기의 집중을 끊지 않음', async () => {
+    db.focus_tasks.push(row());
+    const app = await boot();
+    const remote = { user_id: USER, mode: 'focus', is_running: true, active_task_id: TASK, title: '보고서', completion_key: `${TASK}_1_5400`, end_time: new Date(Date.now() + 5400000).toISOString(), started_at: new Date().toISOString(), paused_at: null, remaining_seconds: 5400, pause_count: 0, resumed_count: 0, updated_at: new Date(Date.now() + 1000).toISOString() };
+    db.current_sessions = [{ ...remote }];
+    app.appState.session.selectedDate = '2026-04-25';
+    app.saveSession();
+    vi.setSystemTime(new Date(2026, 3, 21, 9, 0));
+    app.checkDayRollover();
+    await settle();
+    expect(db.current_sessions[0]).toMatchObject({ mode: 'focus', is_running: true });
+  });
+
+  it('하던 할 일이 지워져도 시작할 때의 제목과 시간으로 기록됨', async () => {
+    db.focus_tasks.push(row({ focus_minutes: 90 }));
+    const app = await boot();
+    app.startFocus(app.appState.tasks[0]);
+    await settle();
+    db.focus_tasks = [];
+    await app.loadCloudState();
+    vi.setSystemTime(new Date(2026, 3, 20, 11, 0));
+    app.completeFocus({ completionType: 'manual_complete' });
+    await settle();
+    expect(db.focus_history[0]).toMatchObject({ title: '보고서', planned_seconds: 5400, actual_seconds: 3600, task_id: null });
   });
 
   it('로그인하지 않아도 기기에 저장되고, 로그인하면 계정으로 한 번만 옮겨짐', async () => {
